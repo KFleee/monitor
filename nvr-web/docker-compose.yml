@@ -1,0 +1,64 @@
+services:
+  nvr-web:
+    image: nvr-web-nvr-web:latest
+    build: .
+    container_name: nvr-web
+    labels:
+      - "autoheal=true"
+    ports:
+      - "0.0.0.0:${WEB_PORT:-8000}:8000"
+    environment:
+      # 录像机连接(密码只在 .env 文件中, 不进代码/镜像)
+      NVR_HOST: ${NVR_HOST:?请在 nvr-web/.env 中设置 NVR_HOST}
+      NVR_USER: ${NVR_USER:-admin}
+      NVR_PASS: ${NVR_PASS:?请在 nvr-web/.env 中设置 NVR_PASS}
+      NVR_SUBTYPE: ${NVR_SUBTYPE:-1}          # 0=主码流(2560x1440 HEVC) 1=子码流(640x480)
+      STREAM_MODE: ${STREAM_MODE:-h264}       # h264=MSE直通(推荐) jpeg=逐帧回退模式
+      # 通道标签: 通道号:名称, 逗号分隔
+      CHANNEL_NAMES: ${CHANNEL_NAMES:-}
+      # 推流参数
+      STREAM_FPS: ${STREAM_FPS:-3}
+      JPEG_QUALITY: ${JPEG_QUALITY:-70}
+      IDLE_STOP: ${IDLE_STOP:-60}             # 无人观看 N 秒后停止拉流
+      # 健康检查参数
+      HEALTH_CHECK_NVR: ${HEALTH_CHECK_NVR:-1}
+      HEALTH_STALE_SEC: ${HEALTH_STALE_SEC:-45}
+      # 人体检测追踪(YOLO26+ByteTrack)
+      DETECT_ENABLE: ${DETECT_ENABLE:-1}
+      DETECT_FPS: ${DETECT_FPS:-2}            # 每通道检测帧率
+      DETECT_CONF: ${DETECT_CONF:-0.35}
+      DETECT_WORKERS: ${DETECT_WORKERS:-2}
+      DETECT_CHANNELS: ${DETECT_CHANNELS:-}   # 空=全部通道, 如 "1,5,8"
+      DETECT_CHANNELS_HIGH: ${DETECT_CHANNELS_HIGH:-}  # 高帧率通道(突变动作)
+      DETECT_FPS_HIGH: ${DETECT_FPS_HIGH:-15}
+      DETECT_MODEL: ${DETECT_MODEL:-}
+      DETECT_INPUT: ${DETECT_INPUT:-480}
+      DETECT_ORT_THREADS: ${DETECT_ORT_THREADS:-1}
+      DETECT_NATIVE_HOST: ${DETECT_NATIVE_HOST:-}   # 如 host.docker.internal
+      DETECT_NATIVE_PORT: ${DETECT_NATIVE_PORT:-17321}
+      POSE_CHANNELS: ${POSE_CHANNELS:-}             # 叠加姿态识别的通道, 如 "2,6"
+      POSE_EVERY: ${POSE_EVERY:-2}                  # 每N个检测帧抽1帧做姿态
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import sys,urllib.request,urllib.error\ntry:\n urllib.request.urlopen('http://127.0.0.1:8000/api/health',timeout=4)\nexcept urllib.error.HTTPError as e:\n sys.stderr.write(e.read().decode(errors='replace')+'\\n');sys.exit(1)"]
+      interval: 20s
+      timeout: 6s
+      retries: 3
+      start_period: 20s
+
+  nvr-autoheal:
+    image: nvr-web-nvr-web:latest
+    container_name: nvr-autoheal
+    command: ["python", "-u", "autoheal.py"]
+    depends_on:
+      - nvr-web
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      AUTOHEAL_LABEL: "autoheal=true"
+      AUTOHEAL_INTERVAL: ${AUTOHEAL_INTERVAL:-10}
+      AUTOHEAL_COOLDOWN: ${AUTOHEAL_COOLDOWN:-90}
+      AUTOHEAL_START_PERIOD: ${AUTOHEAL_START_PERIOD:-15}
+      AUTOHEAL_STOP_TIMEOUT: ${AUTOHEAL_STOP_TIMEOUT:-10}
+    restart: unless-stopped
