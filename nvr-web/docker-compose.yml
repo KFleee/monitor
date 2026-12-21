@@ -3,6 +3,7 @@ services:
     image: nvr-web-nvr-web:latest
     build: .
     container_name: nvr-web
+    mem_reservation: 768m
     labels:
       - "autoheal=true"
     ports:

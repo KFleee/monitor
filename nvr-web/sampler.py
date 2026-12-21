@@ -85,7 +85,8 @@ class Sampler:
             st = self._st[ch] = {"pos": 0.0, "motion": 0.0, "neg": 0.0,
                                  "thumb": None, "pthumb": None, "day": -1,
                                  "n": 0, "pm": 0, "ng": 0, "capped": False}
-        day = int(now // 86400)
+        # 按本地日界结算每日配额(默认UTC会让北京时间的凌晨窗口吃不到新一天配额)
+        day = time.strftime("%Y%m%d", time.localtime(now))
         if st["day"] != day:
             st["day"], st["n"] = day, 0
         if self._total >= self.max_total:

@@ -4,6 +4,7 @@ Docker 不健康容器自动重启看护进程 (零外部依赖, 直连 /var/run
 
 仅处理带有指定标签(默认 autoheal=true)的容器, 不影响宿主机上其他项目容器.
 当目标容器 Docker HEALTHCHECK 状态变为 unhealthy 时, 按冷却周期执行 restart.
+nvr-web 明确报告录像机不可达时只告警, 由应用继续重连录像机.
 """
 import http.client
 import json
@@ -75,6 +76,23 @@ def restart_container(cid: str):
         raise RuntimeError(f"restart {cid[:12]} failed: HTTP {status} {body[:200]!r}")
 
 
+def _recorder_unreachable(name: str, health: dict) -> bool:
+    """仅接受 nvr-web 最近一次检查明确返回的上游连接故障。"""
+    if name != "nvr-web":
+        return False
+    checks = health.get("Log") or []
+    if not checks or checks[-1].get("ExitCode") != 1:
+        return False
+    try:
+        result = json.loads(checks[-1].get("Output") or "")
+    except (ValueError, TypeError):
+        return False
+    return (isinstance(result, dict)
+            and result.get("reason") == "nvr_unreachable"
+            and result.get("ok") is False
+            and result.get("nvrOk") is False)
+
+
 def main():
     signal.signal(signal.SIGTERM, lambda *_: _stop.set())
     signal.signal(signal.SIGINT, lambda *_: _stop.set())
@@ -85,6 +103,7 @@ def main():
         _stop.wait(START_PERIOD)
 
     last_restart: dict[str, float] = {}
+    last_alert: dict[str, float] = {}
     while not _stop.is_set():
         try:
             for c in list_labeled_containers():
@@ -94,9 +113,18 @@ def main():
                 state = info.get("State") or {}
                 health = state.get("Health") or {}
                 if health.get("Status") != "unhealthy":
+                    last_alert.pop(cid, None)
                     continue
 
                 now = time.monotonic()
+                if _recorder_unreachable(name, health):
+                    # 告警单独限频，不推迟其他故障的自动恢复。
+                    if cid not in last_alert or now - last_alert[cid] >= COOLDOWN:
+                        _log(f"告警: {name} 录像机不可达 (nvr_unreachable), "
+                             "保留 unhealthy 状态，跳过重启，继续重连")
+                        last_alert[cid] = now
+                    continue
+                last_alert.pop(cid, None)
                 prev = last_restart.get(cid, 0.0)
                 if prev and now - prev < COOLDOWN:
                     rem = int(COOLDOWN - (now - prev))
