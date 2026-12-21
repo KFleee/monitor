@@ -3,5 +3,6 @@ venv/
 .env
 __pycache__/
 *.pyc
+dataset/
 ws_test.py
 diag.py

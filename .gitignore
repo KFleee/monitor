@@ -12,5 +12,8 @@ venv/
 nvr-web/models/*
 !nvr-web/models/README.md
 
+# 采集的训练数据(图像不入库)
+nvr-web/dataset/
+
 # 系统
 .DS_Store

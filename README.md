@@ -21,6 +21,7 @@ YOLO26 人体检测/追踪与姿态估计,支持 Docker 一键部署、无人观
 │   ├── detector.py     #   YOLO26+ByteTrack 人体检测追踪
 │   ├── native_detector.py  # Mac 原生检测进程(CoreML/ANE + ONNX 姿态)
 │   ├── autoheal.py     #   不健康容器自动重启看护
+│   ├── sampler.py      #   训练数据三源采样(pos/motion/neg)
 │   ├── static/         #   前端单页(监控墙)
 │   ├── models/         #   模型文件(不入库, 见 models/README.md)
 │   └── docker-compose.yml
@@ -60,6 +61,7 @@ python app.py
 | `CHANNELS` | 只跑部分通道,如 `1,2,3` | 1..16 |
 | `CHANNEL_NAMES` | 通道标签,如 `1:大门口,2:车间` | 通道 N |
 | `IDLE_STOP` | 无人观看 N 秒后停流 | 300 |
+| `ALWAYS_ON` | 1=常显模式, 内部常驻订阅全部通道(无人观看也拉流/检测/采样) | 0 |
 | `DETECT_ENABLE` / `DETECT_FPS` | 人体检测开关 / 每通道检测帧率 | 1 / 2 |
 | `DETECT_MODEL` | ONNX 模型路径 | ./models/yolo26n.onnx |
 | `DETECT_CHANNELS_HIGH` / `DETECT_FPS_HIGH` | 高帧率检测通道(突变动作场景) | - / 15 |
@@ -83,6 +85,24 @@ python nvr-web/native_detector.py     # 监听 17321,接收容器转发的帧
 ```
 
 容器内设置 `DETECT_NATIVE_HOST=host.docker.internal` 即接入;进程断开自动回退容器 CPU 推理。
+
+## 训练数据采集(可选)
+
+俯视视角下通用 YOLO 检出率有限, 内置三源采样器持续积累微调样本(`SAMPLE_ENABLE=1`):
+
+| 源 | 触发 | 说明 |
+|---|---|---|
+| `pos/` | 有确认轨迹时按间隔抽帧 | 附 YOLO 格式预标注 `.txt`, 人工校验即可 |
+| `motion/` | 帧差有运动但轨迹未覆盖 | **漏检候选**(模型没看见但有动静), 无预标注, 必须人工补标 |
+| `neg/` | 无轨迹无运动时低频抽帧 | 背景负样本, 人工确认为空后使用 |
+
+样本落在宿主机 `nvr-web/dataset/`(已 gitignore, 不入镜像)。**采集依赖通道在拉流**:
+无人值守采集请配合 `ALWAYS_ON=1`(否则无人观看时拉流自动停止, 采样随之暂停)。
+缩略图差异去重 +
+每通道 300 张(pos+motion 合计, `SAMPLE_MAX_PER_CHANNEL`)封顶, neg 每通道 30 张,
+另有每日/全局总量限额; 通道采满自动停止。标注完成后按
+[`nvr-web/models/README.md`](nvr-web/models/README.md) 导出新 ONNX,
+改 `DETECT_MODEL` 重启即上线, 采集-标注-微调-部署闭环无需改动管线。
 
 ## 工具脚本
 

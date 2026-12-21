@@ -20,6 +20,7 @@ services:
       STREAM_FPS: ${STREAM_FPS:-3}
       JPEG_QUALITY: ${JPEG_QUALITY:-70}
       IDLE_STOP: ${IDLE_STOP:-60}             # 无人观看 N 秒后停止拉流
+      ALWAYS_ON: ${ALWAYS_ON:-0}              # 1=内部常驻订阅, 无人观看也持续拉流/检测/采样
       # 健康检查参数
       HEALTH_CHECK_NVR: ${HEALTH_CHECK_NVR:-1}
       HEALTH_STALE_SEC: ${HEALTH_STALE_SEC:-45}
@@ -38,7 +39,19 @@ services:
       DETECT_NATIVE_PORT: ${DETECT_NATIVE_PORT:-17321}
       POSE_CHANNELS: ${POSE_CHANNELS:-}             # 叠加姿态识别的通道, 如 "2,6"
       POSE_EVERY: ${POSE_EVERY:-2}                  # 每N个检测帧抽1帧做姿态
+      # 训练数据采样(sampler.py, 三源: pos/motion/neg)
+      SAMPLE_ENABLE: ${SAMPLE_ENABLE:-0}
+      SAMPLE_POS_INTERVAL: ${SAMPLE_POS_INTERVAL:-10}
+      SAMPLE_MOTION_COOLDOWN: ${SAMPLE_MOTION_COOLDOWN:-30}
+      SAMPLE_NEG_INTERVAL: ${SAMPLE_NEG_INTERVAL:-600}
+      SAMPLE_MAX_PER_CHANNEL: ${SAMPLE_MAX_PER_CHANNEL:-300}
+      SAMPLE_NEG_MAX_PER_CH: ${SAMPLE_NEG_MAX_PER_CH:-30}
+      SAMPLE_MAX_PER_DAY: ${SAMPLE_MAX_PER_DAY:-150}
+      SAMPLE_MAX_TOTAL: ${SAMPLE_MAX_TOTAL:-30000}
     restart: unless-stopped
+    volumes:
+      # 训练数据采样输出(宿主机 nvr-web/dataset, 不入镜像/不入库)
+      - ./dataset:/app/dataset
     healthcheck:
       test: ["CMD", "python", "-c",
              "import sys,urllib.request,urllib.error\ntry:\n urllib.request.urlopen('http://127.0.0.1:8000/api/health',timeout=4)\nexcept urllib.error.HTTPError as e:\n sys.stderr.write(e.read().decode(errors='replace')+'\\n');sys.exit(1)"]

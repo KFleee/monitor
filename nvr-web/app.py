@@ -66,6 +66,7 @@ CHANNELS = _channels_from_env()
 STREAM_FPS = float(os.environ.get("STREAM_FPS", "6"))
 JPEG_QUALITY = int(os.environ.get("JPEG_QUALITY", "70"))
 IDLE_STOP = int(os.environ.get("IDLE_STOP", "300"))
+ALWAYS_ON = os.environ.get("ALWAYS_ON", "0") in ("1", "true", "yes")
 START_STAGGER = float(os.environ.get("START_STAGGER", "0.35"))
 PORT = int(os.environ.get("PORT", "8000"))
 HEALTH_CHECK_NVR = os.environ.get("HEALTH_CHECK_NVR", "1").lower() in ("1", "true", "yes")
@@ -480,6 +481,13 @@ DET.hub = HUB
 async def lifespan(_app: FastAPI):
     HUB.set_loop(asyncio.get_running_loop())
     DET.start()
+    if ALWAYS_ON:
+        # 常显模式: 内部虚拟订阅者保持全部通道持续拉流(无人观看也不断流),
+        # 检测/训练数据采样 24 小时运行; 队列积压时 Hub 自动丢旧帧
+        for ch in CHANNELS:
+            HUB.subscribe(ch, asyncio.Queue(maxsize=8))
+        print(f"[app] ALWAYS_ON: 已内部订阅 {len(CHANNELS)} 路, "
+              f"持续拉流/检测/采样", flush=True)
     yield
 
 

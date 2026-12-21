@@ -17,6 +17,8 @@ import time
 import cv2
 import numpy as np
 
+from sampler import Sampler   # 训练数据采样(三源: pos/motion/neg)
+
 # ---------------- 配置(环境变量) ----------------
 DETECT_ENABLE = os.environ.get("DETECT_ENABLE", "1") in ("1", "true", "yes")
 DETECT_FPS = float(os.environ.get("DETECT_FPS", "2"))
@@ -298,6 +300,8 @@ class Detector:
         self.q: queue.Queue = queue.Queue(maxsize=64)
         self.trackers: dict[int, IoUTracker] = {}
         self._prev_gray: dict[int, np.ndarray] = {}   # 帧差运动检测的上一帧
+        self._last: dict[int, tuple] = {}   # ch -> (ts_ms, frame, motion) 供采样与结果对齐
+        self.sampler = Sampler()
         self._pose_hist: dict[int, list] = {}         # ch -> [(ts, persons n×56)]
         self.native = None
         if NATIVE_HOST and self.enabled:
@@ -339,13 +343,18 @@ class Detector:
             return
         if ts_ms is None:
             ts_ms = time.time() * 1000
+        # 运动区域每帧统一算一次: CPU 路径供零检出复检, 采样器供漏检候选判定.
+        # 纯原生链路(容器不跑推理)且未开采样时跳过, 省下容器 CPU
+        motion = (self._motion_rois(channel, frame)
+                  if (self.sampler.enabled or self.native is None) else None)
+        self._last[channel] = (ts_ms, frame, motion)
         # 优先原生加速(CoreML/ANE); 不可用则容器内 CPU 推理
         if self.native is not None:
             h, w = frame.shape[:2]
             if self.native.send(channel, ts_ms, w, h, frame.data):
                 return
         try:
-            self.q.put_nowait((channel, frame, ts_ms))
+            self.q.put_nowait((channel, frame, ts_ms, motion))
         except queue.Full:
             pass
 
@@ -433,12 +442,16 @@ class Detector:
                 merged.append(list(b))
         return merged[:2]
 
-    def _infer_persons(self, ch: int, frame) -> np.ndarray:
-        """两级级联: 全帧推理; 零检出时对运动 ROI 裁剪放大复检(小/远景人)."""
+    def _infer_persons(self, ch: int, frame, motion: list | None = None) -> np.ndarray:
+        """两级级联: 全帧推理; 零检出时对运动 ROI 裁剪放大复检(小/远景人).
+        motion: submit 时统一算好的运动区域(像素 xyxy); None 时现场补算
+        (原生链路中断回退 CPU 的首帧会走到这里)."""
         h0, w0 = frame.shape[:2]
         dets = [self._run_model(frame)]
         if not len(dets[0]):
-            for rx1, ry1, rx2, ry2 in self._motion_rois(ch, frame):
+            if motion is None:
+                motion = self._motion_rois(ch, frame)
+            for rx1, ry1, rx2, ry2 in motion:
                 rw, rh = rx2 - rx1, ry2 - ry1
                 mx1, my1 = max(0, rx1 - rw // 2), max(0, ry1 - rh // 4)
                 mx2, my2 = min(w0, rx2 + rw // 2), min(h0, ry2 + rh)
@@ -569,6 +582,11 @@ class Detector:
         }).encode()
         if self.hub is not None:
             self.hub.broadcast(channel, _frame_hdr(channel, payload))
+        # 数据采样: 帧/运动区域取自 submit 时存档(原生路径结果异步回来仍能对上帧)
+        if self.sampler.enabled:
+            last = self._last.get(channel)
+            if last is not None:
+                self.sampler.observe(channel, last[1], tracks, last[2] or [])
         now = time.time()
         if now - self._stat_t >= 2.0:
             for ch, n in self._stat_n.items():
@@ -578,9 +596,9 @@ class Detector:
 
     def _worker(self):
         while True:
-            channel, frame, ts_ms = self.q.get()
+            channel, frame, ts_ms, motion = self.q.get()
             try:
-                dets = self._infer_persons(channel, frame)
+                dets = self._infer_persons(channel, frame, motion)
                 self.process_dets(channel, ts_ms, dets)
             except Exception as e:
                 print(f"[detector] ch{channel} 处理异常: {e}", flush=True)
