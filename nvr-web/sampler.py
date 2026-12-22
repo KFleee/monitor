@@ -22,6 +22,15 @@ from datetime import datetime
 import cv2
 import numpy as np
 
+# 容器内系统时区是 UTC, 但业务时间(文件名/日配额结算/时段窗口)必须用北京时间,
+# 否则 "凌晨3-4点" 的窗口会落到错误的钟点(UTC 3-4 = 北京 11-12)
+try:
+    from zoneinfo import ZoneInfo
+    _BJ = ZoneInfo("Asia/Shanghai")
+except Exception:                      # tzdata 缺失时退化为系统时区并告警
+    _BJ = None
+    print("[sampler] 警告: 时区数据不可用, 时间语义退化为系统时区(UTC)", flush=True)
+
 _JPEG_Q = 85          # 标注用, 质量 85 足够看清小目标
 _THUMB = 24           # neg 整帧去重缩略图边长
 _POS_THUMB = 32       # pos 轨迹区域去重缩略图边长
@@ -94,17 +103,19 @@ class Sampler:
                 print(f"[sampler] ch{ch} 保存失败: {e}", flush=True)
 
     def _observe(self, ch, frame, tracks, motion, now):
+        # 全部时间语义用北京时间(容器系统时区是UTC, 不改会算错时段/日界/文件名)
+        now_bj = datetime.fromtimestamp(now, _BJ) if _BJ else datetime.fromtimestamp(now)
         # 通道时段限制(如 ch05 仅凌晨 3-4 点): 窗口外整帧跳过
         win = self._hour_windows.get(ch)
-        if win is not None and time.localtime(now).tm_hour not in win:
+        if win is not None and now_bj.hour not in win:
             return
         st = self._st.get(ch)
         if st is None:
             st = self._st[ch] = {"pos": 0.0, "motion": 0.0, "neg": 0.0,
                                  "thumb": None, "pthumb": None, "day": -1,
                                  "n": 0, "pm": 0, "ng": 0, "capped": False}
-        # 按本地日界结算每日配额(默认UTC会让北京时间的凌晨窗口吃不到新一天配额)
-        day = time.strftime("%Y%m%d", time.localtime(now))
+        # 按北京日期结算每日配额(北京时间零点刷新)
+        day = now_bj.strftime("%Y%m%d")
         if st["day"] != day:
             st["day"], st["n"] = day, 0
         if self._total >= self.max_total:
@@ -165,7 +176,7 @@ class Sampler:
                 return
 
         name = (f"ch{ch:02d}_"
-                f"{datetime.fromtimestamp(now).strftime('%Y%m%d_%H%M%S')}"
+                f"{now_bj.strftime('%Y%m%d_%H%M%S')}"
                 f"_{int(now * 1000) % 1000:03d}")
         ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), _JPEG_Q])
         if not ok:
