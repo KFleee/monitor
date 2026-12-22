@@ -68,6 +68,10 @@ class Sampler:
                     self._hour_windows[int(ch_s)] = set(range(int(lo), int(hi) + 1))
                 except ValueError:
                     print(f"[sampler] SAMPLE_TIME_WINDOWS 格式错误: {part}", flush=True)
+        # 仅采集指定通道: SAMPLE_CHANNELS="5,9"; 空=全部(还受 DETECT_CHANNELS 限制)
+        _sc = os.environ.get("SAMPLE_CHANNELS", "").strip()
+        self.only_channels = ({int(c) for c in _sc.split(",") if c.strip()}
+                              if _sc else None)
         self._dirs: dict[str, str] = {}
         self._st: dict[int, dict] = {}   # ch -> 各源上次保存时刻/当日计数/缩略图
         self._total = 0
@@ -95,6 +99,8 @@ class Sampler:
     #      motion=帧差运动区域[像素xyxy], 可为空) ----
     def observe(self, ch: int, frame, tracks: list, motion: list):
         if not self.enabled or self._paused:
+            return
+        if self.only_channels is not None and ch not in self.only_channels:
             return
         with self.lock:
             try:
