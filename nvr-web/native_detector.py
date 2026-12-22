@@ -29,16 +29,22 @@ PORT = int(os.environ.get("DET_NATIVE_PORT", "17321"))
 BASE = os.path.dirname(os.path.abspath(__file__))
 DETECT_MODEL = os.environ.get(
     "DETECT_MODEL_COREML",
-    os.path.join(BASE, "models", "yolo26n.mlpackage"))
+    os.path.join(BASE, "models", "yolo26s_person_r1_640.mlpackage"))
 POSE_MODEL = os.environ.get(
     "POSE_MODEL",
     os.path.join(BASE, "models", "yolo26n-pose_416.onnx"))
 CONF = float(os.environ.get("DETECT_CONF", "0.10"))
-INPUT = int(os.environ.get("DETECT_INPUT", "416"))
+INPUT = int(os.environ.get("DETECT_INPUT", "640"))
+# 姿态画布宽: 姿态ONNX固定416输入, 检测模型升级640(INPUT=640)时姿态仍走416, 需解耦
+POSE_INPUT = int(os.environ.get("POSE_INPUT", "416") or 416) or INPUT
 PERSON = 0
 
 _t0 = time.time()
 det_model = ct.models.MLModel(DETECT_MODEL, compute_units=ct.ComputeUnit.ALL)
+_inputs = {i.name: i.type for i in det_model.get_spec().description.input}
+_size = _inputs["image"].imageType
+if (_size.width, _size.height) != (INPUT, INPUT):
+    raise ValueError(f"CoreML 输入为 {_size.width}×{_size.height}，DETECT_INPUT={INPUT}")
 _pose_sess = None
 if os.path.exists(POSE_MODEL):
     _opt = ort.SessionOptions()
@@ -56,9 +62,8 @@ _stats = {"det": 0, "pose": 0}
 _stat_t = time.time()
 
 
-def _letterbox(frame):
+def _letterbox(frame, S=INPUT):
     h0, w0 = frame.shape[:2]
-    S = INPUT
     r = S / max(h0, w0)
     nw, nh = max(1, round(w0 * r)), max(1, round(h0 * r))
     px, py = (S - nw) // 2, (S - nh) // 2
@@ -69,20 +74,33 @@ def _letterbox(frame):
 
 def infer_det(frame):
     canvas, r, px, py, w0, h0 = _letterbox(frame)
-    out = det_model.predict({"image": Image.fromarray(canvas[:, :, ::-1])})
-    d = np.array(list(out.values())[0])[0]        # (300,6)
-    dets = []
-    for x1, y1, x2, y2, s, c in d:
-        if c != PERSON or s < CONF:
-            continue
-        dets.append(((x1 - px) / r / w0, (y1 - py) / r / h0,
-                     (x2 - px) / r / w0, (y2 - py) / r / h0, float(s)))
-    return dets
+    inputs = {"image": Image.fromarray(cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB))}
+    if "confidenceThreshold" in _inputs:
+        inputs["confidenceThreshold"] = CONF
+    out = det_model.predict(inputs)
+    if "coordinates" in out:  # Apple NMS 返回归一化的中心点和宽高
+        boxes = np.asarray(out["coordinates"]).reshape(-1, 4)
+        if not len(boxes):
+            return []
+        confs = np.asarray(out["confidence"]).reshape(len(boxes), -1)
+        cx, cy, w, h = boxes.T * INPUT
+        d = np.column_stack((cx - w/2, cy - h/2, cx + w/2, cy + h/2,
+                             confs.max(1), confs.argmax(1)))
+    else:  # YOLO26 端到端输出 [1, N, 6]，坐标为画布像素 xyxy
+        raw = next(iter(out.values()))
+        if raw.ndim != 3 or raw.shape[-1] != 6:
+            raise ValueError(f"不支持的 CoreML 输出 {raw.shape}")
+        d = raw[0]
+    dets = d[(d[:, 5] == PERSON) & (d[:, 4] >= CONF), :5].astype(np.float32)
+    dets[:, :4] -= (px, py, px, py)
+    dets[:, :4] /= (r*w0, r*h0, r*w0, r*h0)
+    np.clip(dets[:, :4], 0, 1, out=dets[:, :4])
+    return dets[(dets[:, 2] > dets[:, 0]) & (dets[:, 3] > dets[:, 1])]
 
 
 def infer_pose(frame):
     """ONNX CPU 推理(原始输出需NMS), 返回 [框4+分数1+关键点17×3] 归一化列表."""
-    canvas, r, px, py, w0, h0 = _letterbox(frame)
+    canvas, r, px, py, w0, h0 = _letterbox(frame, POSE_INPUT)
     blob = (canvas[:, :, ::-1].transpose(2, 0, 1)[None]
             .astype(np.float32) / 255.0)
     raw = _pose_sess.run(None, {_pose_sess.get_inputs()[0].name: blob})[0]

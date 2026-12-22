@@ -33,8 +33,11 @@ services:
       DETECT_CHANNELS: ${DETECT_CHANNELS:-}   # 空=全部通道, 如 "1,5,8"
       DETECT_CHANNELS_HIGH: ${DETECT_CHANNELS_HIGH:-}  # 高帧率通道(突变动作)
       DETECT_FPS_HIGH: ${DETECT_FPS_HIGH:-15}
+      TRACK_ADAPTIVE_CHANNELS: ${TRACK_ADAPTIVE_CHANNELS:-}
+      TRACK_DETAIL_ROI: ${TRACK_DETAIL_ROI:-}
       DETECT_MODEL: ${DETECT_MODEL:-}
       DETECT_INPUT: ${DETECT_INPUT:-480}
+      CAPTURE_WIDTH: ${CAPTURE_WIDTH:-0}       # 采集存图宽度(0=跟随DETECT_INPUT; 设640用子码流原生分辨率)
       DETECT_ORT_THREADS: ${DETECT_ORT_THREADS:-1}
       DETECT_NATIVE_HOST: ${DETECT_NATIVE_HOST:-}   # 如 host.docker.internal
       DETECT_NATIVE_PORT: ${DETECT_NATIVE_PORT:-17321}
@@ -53,8 +56,8 @@ services:
       SAMPLE_MAX_TOTAL: ${SAMPLE_MAX_TOTAL:-30000}
     restart: unless-stopped
     volumes:
-      # 训练数据采样输出(宿主机 nvr-web/dataset, 不入镜像/不入库)
-      - ./dataset:/app/dataset
+      # 训练数据采样输出(宿主机 nvr-web/dataset-capture, 不入镜像/不入库; 标注流转: capture→pending→labeled)
+      - ./dataset-capture:/app/dataset
     healthcheck:
       test: ["CMD", "python", "-c",
              "import sys,urllib.request,urllib.error\ntry:\n urllib.request.urlopen('http://127.0.0.1:8000/api/health',timeout=4)\nexcept urllib.error.HTTPError as e:\n sys.stderr.write(e.read().decode(errors='replace')+'\\n');sys.exit(1)"]

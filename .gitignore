@@ -1,20 +1,33 @@
 # 环境与凭据(绝不入库)
 .env
-**/.env
+.env.*
 !.env.example
+.rtsp-upstream
+*.log
+*.log.*
+*.pem
+*.key
+*.p12
 
 # Python
 __pycache__/
 *.pyc
 venv/
 
-# 模型权重体积大, 不入库(见 nvr-web/models/README.md)
+# 模型目录只收录已清理元数据的发布产物
 nvr-web/models/*
 !nvr-web/models/README.md
+!nvr-web/models/yolo26s_person_r1_640.pt
+!nvr-web/models/yolo26s_person_r1_640.onnx
+!nvr-web/models/yolo26s_person_r1_640.mlpackage/
+!nvr-web/models/yolo26s_person_r1_640.mlpackage/**
 
 # 采集的训练数据(图像不入库)
 nvr-web/dataset/
+nvr-web/dataset-capture/
+nvr-web/dataset-pending/
 nvr-web/dataset-labeled/
+nvr-web/training-output/
 
 # 系统
 .DS_Store

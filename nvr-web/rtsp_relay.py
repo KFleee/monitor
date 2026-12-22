@@ -1,16 +1,29 @@
 #!/usr/bin/env python3
 """RTSP 端口中继(宿主机运行): 容器 → 宿主机:554 → 录像机:554.
 
-背景: 项目迁移后 OrbStack 容器到录像机(192.168.101.30)的 TCP 不通,
+背景: 项目迁移后 OrbStack 容器到录像机(录像机地址)的 TCP 不通,
 但宿主机直连正常; 在宿主机上做纯 TCP 转发对 ffmpeg 完全透明.
 用系统 Python 即可运行(仅标准库), 无需依赖:
-  nohup python3 rtsp_relay.py >/tmp/rtsp_relay.log 2>&1 &
-持久化见 com.kfleess.rtsp-relay.plist (LaunchAgent).
+  NVR_RELAY_UPSTREAM=录像机地址 nohup python3 rtsp_relay.py >/tmp/rtsp_relay.log 2>&1 &
+LaunchAgent 可从脚本旁的 .rtsp-upstream 读取录像机地址。
 """
 import asyncio
+import os
+from pathlib import Path
 
 LISTEN = ("0.0.0.0", 554)
-UPSTREAM = ("192.168.101.30", 554)
+def get_upstream_host():
+    host = os.environ.get("NVR_RELAY_UPSTREAM", "").strip()
+    if not host:
+        config = Path(__file__).with_name(".rtsp-upstream")
+        if config.is_file():
+            host = config.read_text(encoding="utf-8").strip()
+    if not host:
+        raise SystemExit("请设置 NVR_RELAY_UPSTREAM 或填写 .rtsp-upstream")
+    return host
+
+
+UPSTREAM = (get_upstream_host(), 554)
 
 
 async def pipe(rd, wr):

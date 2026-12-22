@@ -1,8 +1,16 @@
 models/*.pt
 venv/
 .env
+.env.*
+.rtsp-upstream
+*.log
+*.log.*
 __pycache__/
 *.pyc
 dataset/
+dataset-labeled/
+dataset-pending/
+dataset-capture/
+training-output/
 ws_test.py
 diag.py

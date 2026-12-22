@@ -39,7 +39,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect  # noqa: E402
 from fastapi.responses import FileResponse, JSONResponse  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 
-from detector import (DET, DETECT_FPS, DETECT_INPUT,  # noqa: E402
+from detector import (DET, DETECT_FPS, CAPTURE_WIDTH,  # noqa: E402
                       DETECT_CHANNELS_HIGH, DETECT_FPS_HIGH,
                       POSE_CHANNELS, POSE_EVERY)
 
@@ -162,6 +162,9 @@ class ChannelWorker(threading.Thread):
         self._interval = 1.0 / max(STREAM_FPS, 0.1)
         self._n, self._t = 0, time.time()
         self._fail_logged = False
+        self._last_det_ts = 0
+        self._fcnt = 0
+        self._det_fps = DETECT_FPS_HIGH if channel in DETECT_CHANNELS_HIGH else DETECT_FPS
 
     def stop(self):
         self._halt.set()
@@ -197,12 +200,14 @@ class ChannelWorker(threading.Thread):
                "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
                "-frag_duration", "1000000",
                "pipe:1"]
-        if det_fd is not None:   # 第二输出: 抽帧+缩放到检测输入宽度(省一半以上传输)
+        if det_fd is not None:   # 第二输出: 抽帧+缩放到采集宽度(省一半以上传输)
             # 高帧率通道(突变动作场景)用 DETECT_FPS_HIGH 全采样
-            fps = (DETECT_FPS_HIGH if self.channel in DETECT_CHANNELS_HIGH
-                   else DETECT_FPS)
+            # 固定抽帧时间原点，媒体时钟和 fMP4 共用同一输入时间轴。
+            fps = f"fps={self._det_fps}"
+            if self.channel in DET.streams:
+                fps += ":start_time=0"
             cmd += ["-map", "0:v:0",
-                    "-vf", f"fps={fps},scale={DETECT_INPUT}:-2",
+                    "-vf", f"{fps},scale={CAPTURE_WIDTH}:-2",
                     "-c:v", "rawvideo", "-pix_fmt", "bgr24",
                     "-f", "rawvideo", f"/proc/self/fd/{det_fd}"]
         return cmd
@@ -216,20 +221,21 @@ class ChannelWorker(threading.Thread):
             return
         s = self._frame_stride
         off = 0
-        now = None
-        self._fcnt = getattr(self, "_fcnt", 0)
         while len(self._raw_buf) - off >= s:
-            if now is None:
-                now = time.time() * 1000      # 帧提取时刻打点(同一批共用)
+            # 同一管道批次可包含多帧，每帧的检测和姿态共用一个唯一时间戳。
+            ts_ms = max(time.time_ns() // 1_000_000, self._last_det_ts + 1)
+            self._last_det_ts = ts_ms
             frame = np.frombuffer(
                 self._raw_buf[off:off + s], np.uint8).reshape(
                 self._frame_h, self._frame_w, 3)
-            DET.submit(self.channel, frame, now)
-            # 姿态识别: 复用检测帧, 每N帧抽1帧(ch2/6等指定通道)
+            # 同批出管的帧可能只差 1 ms，播放和运动估计使用 fps 滤镜输出时间。
+            media_ms = round(self._fcnt * 1000 / self._det_fps)
+            pose_due = self.channel in POSE_CHANNELS and (self._fcnt + 1) % POSE_EVERY == 0
+            DET.submit(self.channel, frame, ts_ms, media_ms=media_ms, pose_due=pose_due,
+                       detail_due=self._fcnt % 5 == 0)
             self._fcnt += 1
-            if POSE_CHANNELS and self.channel in POSE_CHANNELS \
-                    and self._fcnt % POSE_EVERY == 0:
-                DET.submit_pose(self.channel, frame, now)
+            if pose_due:
+                DET.submit_pose(self.channel, frame, ts_ms)
             off += s
         if off:
             del self._raw_buf[:off]     # 原地丢弃已消费部分
@@ -237,7 +243,7 @@ class ChannelWorker(threading.Thread):
     def _run_h264(self):
         while not self._halt.is_set():
             det_r = det_w = None
-            if DET.enabled:
+            if DET.accepts(self.channel) or (DET.enabled and self.channel in POSE_CHANNELS):
                 det_r, det_w = os.pipe()
             try:
                 self.proc = subprocess.Popen(
@@ -252,6 +258,9 @@ class ChannelWorker(threading.Thread):
                 if det_w is not None:
                     os.close(det_w)          # 父进程只保留读端
             self._raw_buf = bytearray()
+            self._fcnt = 0
+            if self.channel in DET.streams:
+                DET.streams[self.channel].reset()
             self._frame_stride = None
             sel = selectors.DefaultSelector()
             sel.register(self.proc.stdout, selectors.EVENT_READ, "fmp4")
@@ -296,12 +305,12 @@ class ChannelWorker(threading.Thread):
                                 self.mime = codec
                                 self.last_init = init
                                 dims = _parse_dims(init)
-                                if dims and DET.enabled:
-                                    # 旁路已缩放为 DETECT_INPUT 宽(高按AR取偶),
+                                if dims and det_r is not None:
+                                    # 旁路已缩放为 CAPTURE_WIDTH 宽(高按AR取偶),
                                     # 帧步长必须按缩放后尺寸算, 不是原始流尺寸
                                     sw, sh = dims
-                                    tw = DETECT_INPUT
-                                    th = max(2, round(sh * DETECT_INPUT / sw / 2) * 2)
+                                    tw = CAPTURE_WIDTH
+                                    th = max(2, round(sh * CAPTURE_WIDTH / sw / 2) * 2)
                                     self._frame_w, self._frame_h = tw, th
                                     self._frame_stride = tw * th * 3
                                 HUB.broadcast(self.channel, _frame(

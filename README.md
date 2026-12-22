@@ -78,7 +78,7 @@ python app.py
 
 ## Mac 原生加速(可选)
 
-在 Mac 宿主机上运行(需 `coremltools`、`onnxruntime`、`opencv-python`):
+本机已由 `com.nvr.detector` 管理原生进程，登录后自动启动。查看[部署与回滚说明](nvr-web/models/README.md)可检查运行状态。其他 Mac 未配置该服务时，在安装了 `coremltools`、`onnxruntime`、`opencv-python` 和 Pillow 的环境中手动启动。
 
 ```bash
 python nvr-web/native_detector.py     # 监听 17321,接收容器转发的帧
@@ -100,9 +100,11 @@ python nvr-web/native_detector.py     # 监听 17321,接收容器转发的帧
 无人值守采集请配合 `ALWAYS_ON=1`(否则无人观看时拉流自动停止, 采样随之暂停)。
 缩略图差异去重 +
 每通道 300 张(pos+motion 合计, `SAMPLE_MAX_PER_CHANNEL`)封顶, neg 每通道 30 张,
-另有每日/全局总量限额; 通道采满自动停止。标注完成后按
-[`nvr-web/models/README.md`](nvr-web/models/README.md) 导出新 ONNX,
-改 `DETECT_MODEL` 重启即上线, 采集-标注-微调-部署闭环无需改动管线。
+另有每日及全局总量限额，通道采满自动停止。
+
+## 俯视人体检测微调
+
+[两阶段训练方案](nvr-web/training/README.md)记录了 X-AnyLabeling 标注转换、逐通道随机划分、Mac MPS 训练、断点恢复与测试损失曲线。第一轮 YOLO26s 已用于 Mac CoreML 检测和容器 ONNX 回退。参见[模型部署](nvr-web/models/README.md)与[待标图片预打标](nvr-web/training/README.md#待标图片预打标)。
 
 ## 工具脚本
 

@@ -8,7 +8,7 @@ HOST = os.environ.get("NVR_HOST")
 USER = os.environ.get("NVR_USER", "admin")
 PASS = os.environ.get("NVR_PASS")
 if not HOST:
-    sys.exit("错误: 请先设置环境变量 NVR_HOST(录像机IP地址), 例如: export NVR_HOST='192.168.1.100'")
+    sys.exit("错误: 请先设置环境变量 NVR_HOST(录像机IP地址), 例如: export NVR_HOST='录像机地址'")
 if not PASS:
     sys.exit("错误: 请先设置环境变量 NVR_PASS(录像机设备密码), 例如: export NVR_PASS='xxx'")
 AUTH = f"{quote(USER)}:{quote(PASS)}"

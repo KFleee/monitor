@@ -1,0 +1,180 @@
+"""将 X-AnyLabeling 人体框转换为独立的 YOLO 数据集，逐通道随机分层抽样。"""
+
+import argparse
+import csv
+from collections import defaultdict
+from hashlib import sha256
+from io import BytesIO
+import json
+import math
+from pathlib import Path
+import random
+import re
+from tempfile import TemporaryDirectory
+
+from PIL import Image
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SPLITS = ("train", "val", "test")
+
+
+def convert_shape(shape, width, height):
+    if shape.get("shape_type") != "rectangle" or shape.get("label") != "person":
+        raise ValueError("只接受 person 矩形框")
+    points = shape["points"]
+    if len(points) not in (2, 4) or any(len(pt) != 2 for pt in points):
+        raise ValueError("矩形应有 2 个对角点或 4 个角点")
+    if not all(math.isfinite(v) for p in points for v in p):
+        raise ValueError("坐标必须是有限数值")
+    xs, ys = zip(*points)
+    if len(set(xs)) != 2 or len(set(ys)) != 2 or len(set(zip(xs, ys))) != len(points):
+        raise ValueError("矩形退化或角点异常")
+    raw = (min(xs), min(ys), max(xs), max(ys))
+    x1, y1, x2, y2 = clipped = (max(0, raw[0]), max(0, raw[1]),
+                               min(width, raw[2]), min(height, raw[3]))
+    if x2 <= x1 or y2 <= y1:
+        raise ValueError("裁剪后为空框")
+    xywh = ((x1+x2)/(2*width), (y1+y2)/(2*height), (x2-x1)/width, (y2-y1)/height)
+    return "0 " + " ".join(f"{v:.9f}" for v in xywh) + "\n", raw != clipped
+
+
+def split_channel(records, seed, channel):
+    """每组各留 15% 验证和测试，图片数四舍五入，再按最大余数分配正样本。"""
+    total = len(records)
+    holdout = (15 * total + 50) // 100
+    targets = [total - 2 * holdout, holdout, holdout]
+    rng = random.Random(f"{seed}:{channel}")
+    positive = [r for r in records if r["boxes"]]
+    negative = [r for r in records if not r["boxes"]]
+    rng.shuffle(positive)
+    rng.shuffle(negative)
+    counts = [n * len(positive) // total for n in targets]
+    remainder = len(positive) - sum(counts)
+    order = list(range(3))
+    rng.shuffle(order)  # 同余数时随机打破平局
+    order.sort(key=lambda i: targets[i] * len(positive) % total, reverse=True)
+    for i in order[:remainder]:
+        counts[i] += 1
+    for split, size, npos in zip(SPLITS, targets, counts):
+        for pool, n in ((positive, npos), (negative, size - npos)):
+            for _ in range(n):
+                pool.pop()["split"] = split
+
+
+def read_source(source):
+    images = {p for p in source.rglob("*") if p.suffix.lower() in (".jpg", ".jpeg", ".png")}
+    annotations = set(source.rglob("*.json"))
+    if not images or {p.with_suffix(".json") for p in images} != annotations:
+        raise ValueError("找不到配对数据，或存在缺少同名 JSON / 图片的样本")
+    seen = {}
+    stems = set()
+    records, excluded = [], []
+    for image in sorted(images):
+        rel = image.relative_to(source).as_posix()
+        channel = image.stem.partition("_")[0]
+        if not re.fullmatch(r"ch\d+", channel) or image.stem in stems:
+            raise ValueError(f"{rel} 通道名异常或文件名冲突")
+        stems.add(image.stem)
+        raw = image.with_suffix(".json").read_bytes()
+        doc = json.loads(raw)
+        if doc["imagePath"] != image.name or not isinstance(doc["shapes"], list):
+            raise ValueError(f"{rel} 标注文件结构异常或图片名不匹配")
+        if doc.get("checked") is not True:
+            excluded.append({"source": rel, "reason": "unchecked"})
+            continue
+        if any(s.get("review_status") == "pending" for s in doc["shapes"]):
+            excluded.append({"source": rel, "reason": "pending"})
+            continue
+        data = image.read_bytes()
+        digest = sha256(data).hexdigest()
+        if digest in seen:
+            raise ValueError(f"重复图片 {rel} 和 {seen[digest]}")
+        seen[digest] = rel
+        with Image.open(BytesIO(data)) as im:
+            im.load()
+            width, height = im.size
+            if (width, height) != (doc["imageWidth"], doc["imageHeight"]) or im.getexif().get(274, 1) != 1:
+                raise ValueError(f"{rel} 图片尺寸或方向与标注不符")
+        labels, clips = [], 0
+        for shape in doc["shapes"]:
+            try:
+                label, clipped = convert_shape(shape, width, height)
+            except (ValueError, TypeError, KeyError) as exc:
+                raise ValueError(f"{rel} 标注异常 {exc}") from exc
+            if label in labels:
+                raise ValueError(f"{rel} 存在重复框")
+            labels.append(label)
+            clips += int(clipped)
+        records.append(dict(source=rel, channel=channel, split=None, boxes=len(labels),
+                            clipped=clips, image_sha256=digest, json_sha256=sha256(raw).hexdigest(),
+                            labels="".join(labels)))
+    return records, excluded
+
+
+def counts(rows):
+    return dict(images=len(rows), positive=sum(bool(r["boxes"]) for r in rows),
+                negative=sum(not r["boxes"] for r in rows), boxes=sum(r["boxes"] for r in rows))
+
+
+def stats(rows):
+    return {"all": counts(rows), **{s: counts([r for r in rows if r["split"] == s]) for s in SPLITS}}
+
+
+def prepare(source, output, seed):
+    if output.exists() or output.is_symlink():
+        raise FileExistsError(f"保留已有数据，请指定新的 --output 目录 {output}")
+    if output.is_relative_to(source):
+        raise ValueError("输出目录不能位于原始数据内")
+    records, excluded = read_source(source)
+    groups = defaultdict(list)
+    for record in records:
+        groups[record["channel"]].append(record)
+    for channel, rows in sorted(groups.items()):
+        split_channel(rows, seed, channel)
+    if {r["split"] for r in records} != set(SPLITS):
+        raise ValueError("数据不足，无法划分非空的训练、验证和测试集")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=output.parent, prefix=".prepare-") as tmp:
+        staging = Path(tmp)
+        for split in SPLITS:
+            for part in ("images", "labels"):
+                (staging / part / split).mkdir(parents=True)
+        manifest = staging / "manifest.csv"
+        with manifest.open("w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=["source", "channel", "split", "boxes", "clipped",
+                                                   "image_sha256", "json_sha256", "label_sha256"])
+            writer.writeheader()
+            for r in records:
+                image = source / r["source"]
+                split = r["split"]
+                data = image.read_bytes()
+                if sha256(data).hexdigest() != r["image_sha256"]:
+                    raise ValueError(f"生成过程中原图被修改 {image}")
+                (staging / "images" / split / image.name).write_bytes(data)
+                labels = r.pop("labels").encode()
+                (staging / "labels" / split / (image.stem + ".txt")).write_bytes(labels)
+                r["label_sha256"] = sha256(labels).hexdigest()
+                writer.writerow(r)
+        summary = dict(seed=seed, val_fraction=0.15, test_fraction=0.15, excluded=excluded,
+                       clipped_boxes=sum(r["clipped"] for r in records),
+                       splits=stats(records), channels={ch: stats(rows) for ch, rows in sorted(groups.items())},
+                       manifest_sha256=sha256(manifest.read_bytes()).hexdigest())
+        (staging / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
+                                              encoding="utf-8")
+        yaml = (f"path: {json.dumps(str(output), ensure_ascii=False)}\n"
+                "train: images/train\nval: images/val\ntest: images/test\nnames:\n  0: person\n")
+        (staging / "dataset.yaml").write_text(yaml, encoding="utf-8")
+        staging.rename(output)
+    print(output / "dataset.yaml")
+    print(json.dumps(summary["splits"], indent=2))
+    print("manifest SHA-256", summary["manifest_sha256"])
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", type=Path, default=ROOT / "dataset-labeled")
+    parser.add_argument("--output", type=Path, default=ROOT / "training-output" / "dataset")
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
+    prepare(args.source.resolve(), args.output.resolve(), args.seed)

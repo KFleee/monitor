@@ -3,20 +3,25 @@
 YOLO26 + ByteTrack-lite 人体检测追踪模块
 - ONNX 推理(onnxruntime CPU, 容器内无需 torch)
 - 帧来源: app.py 的 ffmpeg 旁路输出(rawvideo, DETECT_FPS 帧/秒), 不增加 RTSP 连接
-- 追踪: 两阶段关联的 ByteTrack 简化实现(IoU 关联 + 速度滑行, 无卡尔曼滤波)
+- 追踪: 两阶段关联的 ByteTrack 简化实现(IoU 关联 + 速度滑行)
+- TRACK_ADAPTIVE_CHANNELS 可选按媒体时间自适应卡尔曼滤波 + 同帧多源关联
 - 结果经 Hub 以 JSON 控制帧(type=det)广播, 坐标为相对原画面的归一化 xywh
 """
 import json
+import math
 import os
 import queue
 import socket
 import struct
 import threading
 import time
+from collections import deque
+from dataclasses import dataclass
 
 import cv2
 import numpy as np
 
+from adaptive_tracker import AdaptiveTracker, iou as _iou, merge_detail
 from sampler import Sampler   # 训练数据采样(三源: pos/motion/neg)
 
 # ---------------- 配置(环境变量) ----------------
@@ -27,6 +32,9 @@ DETECT_HIGH = float(os.environ.get("DETECT_HIGH", "0.4"))    # ByteTrack 高/低
 DETECT_IOU = float(os.environ.get("DETECT_IOU", "0.45"))     # NMS 阈值
 DETECT_WORKERS = int(os.environ.get("DETECT_WORKERS", "2"))
 DETECT_INPUT = int(os.environ.get("DETECT_INPUT", "480"))
+# 采集帧宽(仅影响采样器存图分辨率, 推理画布仍为 DETECT_INPUT);
+# 0/未设置 = 跟随 DETECT_INPUT(旧行为). 设为子码流原生宽(如640)可免缩放保留细节
+CAPTURE_WIDTH = int(os.environ.get("CAPTURE_WIDTH", "0") or 0) or DETECT_INPUT
 DETECT_ORT_THREADS = int(os.environ.get("DETECT_ORT_THREADS", "1"))
 PERSON_CLS = 0                                              # COCO class 0 = person
 MAX_COAST = 5                                               # 丢失后滑行帧数(12fps下≈0.42秒)
@@ -54,6 +62,21 @@ POSE_FUSE = os.environ.get("POSE_FUSE", "1") in ("1", "true")    # 姿态融合�
 FUSE_WINDOW = 600            # 姿态结果可作为交叉验证的时间窗(ms)
 FUSE_IOU = 0.40              # 判定"姿态证实"的IoU阈值
 FUSE_INJECT = 0.55           # 姿态独有目标的注入门槛(其自身分数)
+POSE_HISTORY_SIZE = 128      # 15fps 下约 8 秒，覆盖检测与姿态异步返回的时差
+
+
+TRACK_ADAPTIVE_CHANNELS = {int(c) for c in os.getenv("TRACK_ADAPTIVE_CHANNELS", "").split(",")
+                           if c.strip()}
+# 可选单通道局部放大复检 ch,x1,y1,x2,y2，坐标为全图比例。
+_detail = os.getenv("TRACK_DETAIL_ROI", "").strip()
+DETAIL_ROIS = {}
+if _detail:
+    _ch, _x, _y, _r, _b = _detail.split(",")
+    _roi = tuple(map(float, (_x, _y, _r, _b)))
+    if not (0 <= _roi[0] < _roi[2] <= 1 and 0 <= _roi[1] < _roi[3] <= 1):
+        raise ValueError("TRACK_DETAIL_ROI 需要 0..1 范围内的 xyxy")
+    if int(_ch) in TRACK_ADAPTIVE_CHANNELS:
+        DETAIL_ROIS[int(_ch)] = _roi
 
 
 # ---------------- ByteTrack-lite ----------------
@@ -64,15 +87,6 @@ class _Track:
         self.tid, self.box, self.score = tid, box, score
         self.vel = np.zeros(4, np.float32)
         self.hits, self.misses = 1, 0
-
-
-def _iou(a, b):
-    # a: (4,), b: (4,) xyxy
-    xx1, yy1 = max(a[0], b[0]), max(a[1], b[1])
-    xx2, yy2 = min(a[2], b[2]), min(a[3], b[3])
-    inter = max(0.0, xx2 - xx1) * max(0.0, yy2 - yy1)
-    ua = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
-    return inter / ua if ua > 1e-9 else 0.0
 
 
 def _near(a, b):
@@ -90,6 +104,8 @@ class IoUTracker:
         self.tracks: list[_Track] = []
         self._next_id = 1
         self.lock = threading.Lock()
+        self._display_at = 0.0
+        self._display_boxes: dict[int, tuple[float, float, float, float]] = {}
 
     def _match(self, dets, taken_t, taken_d, iou_min):
         """贪心关联: dets 为 (N,5) xyxy+score.
@@ -177,6 +193,36 @@ class IoUTracker:
                 if t.hits >= MIN_HITS and t.misses < 2
                 and id(t) not in hidden]
 
+    def display_boxes(self, ts_ms: float, tracks):
+        """平滑绘制坐标，保持关联和采样使用的轨迹坐标。"""
+        dt = ts_ms - self._display_at
+        previous = self._display_boxes if 0 < dt <= 350 else {}
+        center_memory = math.exp(-max(0, dt) / 100)
+        size_memory = math.exp(-max(0, dt) / 65)
+        displayed = {}
+        boxes = []
+        for tid, x, y, w, h, score in tracks:
+            if min(w, h) < 0.0001 or not all(map(math.isfinite, (x, y, w, h, score))):
+                continue
+            cx, cy = x + w / 2, y + h / 2
+            prior = previous.get(tid)
+            if prior:
+                px, py, pw, ph = prior
+                dx, dy = cx - px, cy - py
+                motion = max(abs(dx) / w, abs(dy) / h)
+                # 静止时平滑微小跳动，位移超过体型的 22% 时立即跟随。
+                memory = center_memory * max(0.0, 1.0 - (motion / 0.22) ** 2)
+                cx -= max(-0.08 * w, min(0.08 * w, dx * memory))
+                cy -= max(-0.08 * h, min(0.08 * h, dy * memory))
+                w += max(-0.12 * w, min(0.12 * w, (pw - w) * size_memory))
+                h += max(-0.12 * h, min(0.12 * h, (ph - h) * size_memory))
+            displayed[tid] = (cx, cy, w, h)
+            boxes.append((tid, cx - w / 2, cy - h / 2, w, h, score))
+        if dt > 0:
+            self._display_boxes = displayed
+            self._display_at = ts_ms
+        return boxes
+
 
 # ---------------- 原生加速链路(Mac CoreML/ANE) ----------------
 class NativeLink:
@@ -197,6 +243,13 @@ class NativeLink:
              task: int = 0) -> bool:
         if self.sock is None:
             return False
+        longest_side = max(w, h)
+        if longest_side > DETECT_INPUT:
+            # 原生模型会缩到 DETECT_INPUT，传输无需使用采集宽度。
+            frame = np.asarray(data)
+            h = max(1, round(h * DETECT_INPUT / longest_side))
+            w = max(1, round(w * DETECT_INPUT / longest_side))
+            data = cv2.resize(frame, (w, h), interpolation=cv2.INTER_AREA).data
         try:
             self.q.put_nowait((ch, int(ts_ms), w, h, data, task))
             return True
@@ -292,6 +345,94 @@ class NativeLink:
             print("[native] 原生检测进程断开, 回退容器 CPU 推理", flush=True)
 
 
+@dataclass
+class _Frame:
+    media_ms: int | None
+    wait_pose: bool
+    roi: tuple | None
+    sample: tuple | None
+    dets: np.ndarray | None = None
+    poses: np.ndarray | None = None
+    detail: np.ndarray | None = None
+    deadline: float = 0.
+
+
+class TrackingStream:
+    """在独立线程中限时等待同帧结果，不能阻塞负责所有通道的 socket reader。"""
+    def __init__(self, channel, publish):
+        self.channel = channel
+        self.publish = publish
+        self.pending = {}
+        self.cv = threading.Condition()
+        self.reset()
+
+    def reset(self):
+        with self.cv:
+            self.pending.clear()
+            self.tracker = AdaptiveTracker(DETECT_HIGH)
+            self.cv.notify()
+
+    def register(self, ts, media_ms, wait_pose, roi, sample=None):
+        with self.cv:
+            # 覆盖 CPU 回退队列和正在推理的帧，拥塞时不保留过期的采样图。
+            if len(self.pending) >= 96:
+                self.pending.pop(next(iter(self.pending)))
+            if len(self.pending) >= 8:
+                self.pending[list(self.pending)[-8]].sample = None
+            self.pending[ts] = _Frame(media_ms, wait_pose, roi, sample)
+
+    def discard(self, ts):
+        with self.cv:
+            self.pending.pop(ts, None)
+            self.cv.notify()
+
+    def receive(self, ts, kind, rows):
+        with self.cv:
+            frame = self.pending.get(ts)
+            if frame is None:  # 已经发布、已丢弃或者上一轮拉流的回包
+                return
+            if kind == "dets":
+                # 原生断开时 CPU 多线程可能乱序。更新的结果已到则跳过缺失的旧帧。
+                for old in list(self.pending):
+                    if old == ts:
+                        break
+                    if self.pending[old].dets is None:
+                        del self.pending[old]
+                frame.deadline = time.monotonic() + .055
+            setattr(frame, kind, rows)
+            self.cv.notify()
+
+    def _ready(self):
+        while True:
+            ts = next(iter(self.pending), None)
+            if ts is None or self.pending[ts].dets is None:
+                self.cv.wait()
+                continue
+            frame = self.pending[ts]
+            remaining = frame.deadline - time.monotonic()
+            if remaining > 0 and ((frame.wait_pose and frame.poses is None)
+                                  or (frame.roi is not None and frame.detail is None)):
+                self.cv.wait(remaining)
+                continue
+            return ts, self.pending.pop(ts)
+
+    def run(self):
+        while True:
+            try:
+                with self.cv:
+                    ts, frame = self._ready()
+                    tracker = self.tracker
+                dets = merge_detail(frame.dets, frame.detail, frame.roi)
+                clock = ts if frame.media_ms is None else frame.media_ms
+                tracks = tracker.update(dets, clock, frame.poses if POSE_FUSE else None)
+                with self.cv:
+                    if tracks is not None and tracker is self.tracker:
+                        self.publish(self.channel, ts, tracks, media_ms=frame.media_ms,
+                                     poses=frame.poses, sample=frame.sample)
+            except Exception as e:
+                print(f"[detector] ch{self.channel} 追踪异常: {e}", flush=True)
+
+
 # ---------------- 检测器 ----------------
 class Detector:
     def __init__(self):
@@ -302,13 +443,19 @@ class Detector:
         self._prev_gray: dict[int, np.ndarray] = {}   # 帧差运动检测的上一帧
         self._last: dict[int, tuple] = {}   # ch -> (ts_ms, frame, motion) 供采样与结果对齐
         self.sampler = Sampler()
-        self._pose_hist: dict[int, list] = {}         # ch -> [(ts, persons n×56)]
-        self.native = None
+        self._pose_hist: dict[int, deque[tuple[float, np.ndarray]]] = {}
+        self.streams = {ch: TrackingStream(ch, self._publish) for ch in TRACK_ADAPTIVE_CHANNELS}
+        self.native = self.detail = None
         if NATIVE_HOST and self.enabled:
             self.native = NativeLink(NATIVE_HOST, NATIVE_PORT)
             self.native.on_dets = self.process_dets
             self.native.on_pose = self.process_pose
+            if DETAIL_ROIS:
+                # 复用原生检测协议，独立连接区分全图和局部返回的同一时间戳。
+                self.detail = NativeLink(NATIVE_HOST, NATIVE_PORT)
+                self.detail.on_dets = lambda ch, ts, rows: self.streams[ch].receive(ts, "detail", rows)
         self._stat_n: dict[int, int] = {}
+        self._stat_lock = threading.Lock()
         self._stat_t = time.time()
         self.fps: dict[int, float] = {}
         self._frame = None
@@ -329,34 +476,54 @@ class Detector:
     def start(self):
         if not self.enabled:
             return
+        for ch, stream in self.streams.items():
+            threading.Thread(target=stream.run, daemon=True, name=f"track{ch}").start()
         for i in range(DETECT_WORKERS):
             threading.Thread(target=self._worker, daemon=True,
                              name=f"det{i}").start()
 
-    def submit(self, channel: int, frame: np.ndarray, ts_ms: float | None = None):
+    def accepts(self, channel: int) -> bool:
+        return self.enabled and (DETECT_CHANNELS is None or channel in DETECT_CHANNELS)
+
+    def submit(self, channel: int, frame: np.ndarray, ts_ms: float | None = None,
+               *, media_ms=None, pose_due=False, detail_due=False):
         """frame: BGR ndarray(原始分辨率); ts_ms=帧提取时刻(毫秒).
         时间戳必须在提交时打点, 不能在推理后打点, 否则排队+推理耗时会
         变成随负载变化的框滞后."""
-        if not self.enabled:
+        if not self.accepts(channel):
             return
-        if DETECT_CHANNELS is not None and channel not in DETECT_CHANNELS:
-            return
-        if ts_ms is None:
-            ts_ms = time.time() * 1000
+        # JPEG 入口可能给出浮点毫秒，登记键须和原生协议 uint64 一致。
+        ts_ms = int(time.time() * 1000 if ts_ms is None else ts_ms)
         # 运动区域每帧统一算一次: CPU 路径供零检出复检, 采样器供漏检候选判定.
         # 纯原生链路(容器不跑推理)且未开采样时跳过, 省下容器 CPU
         motion = (self._motion_rois(channel, frame)
                   if (self.sampler.enabled or self.native is None) else None)
         self._last[channel] = (ts_ms, frame, motion)
+        stream = self.streams.get(channel)
+        roi = DETAIL_ROIS.get(channel) if detail_due and self.detail and self.detail.sock else None
+        if stream:
+            connected = self.native is not None and self.native.sock is not None
+            if not connected:
+                roi = None
+            if roi:
+                h, w = frame.shape[:2]
+                x, y, r, b = np.rint(np.array(roi) * (w, h, w, h)).astype(int)
+                roi = (x/w, y/h, r/w, b/h) if r-x >= 32 and b-y >= 32 else None
+            sample = (ts_ms, frame, motion) if self.sampler.enabled else None
+            stream.register(ts_ms, media_ms, pose_due and connected, roi, sample)
         # 优先原生加速(CoreML/ANE); 不可用则容器内 CPU 推理
         if self.native is not None:
             h, w = frame.shape[:2]
             if self.native.send(channel, ts_ms, w, h, frame.data):
+                if roi:
+                    crop = np.ascontiguousarray(frame[y:b, x:r])
+                    self.detail.send(channel, ts_ms, r-x, b-y, crop.data)
                 return
         try:
             self.q.put_nowait((channel, frame, ts_ms, motion))
         except queue.Full:
-            pass
+            if stream:
+                stream.discard(ts_ms)
 
     def _run_model(self, img) -> np.ndarray:
         """对图像推理, 返回该图像像素坐标 xyxy+score (N,5), person+NMS 后."""
@@ -497,36 +664,39 @@ class Detector:
 
     def process_pose(self, channel: int, ts_ms: float, persons: np.ndarray):
         """姿态结果 → 记录历史(供融合) + 广播 (框4+分数1+关键点17×3)."""
-        if len(persons):
-            hist = self._pose_hist.setdefault(channel, [])
-            hist.append((ts_ms, persons))
-            del hist[:-4]              # 只留最近4条
+        if channel in self.streams:
+            self.streams[channel].receive(ts_ms, "poses", persons)
+            return
+        hist = self._pose_hist.get(channel)
+        if hist is None:
+            hist = self._pose_hist[channel] = deque(maxlen=POSE_HISTORY_SIZE)
+        hist.append((ts_ms, persons))
+        self._publish_pose(channel, ts_ms, persons)
+
+    def _publish_pose(self, channel, ts_ms, persons, media_ms=None):
         rows = []
         for p in persons:
             rows.append([round(float(v), 4) for v in p])
         payload = json.dumps({"type": "pose", "ch": channel,
-                              "ts": int(ts_ms), "persons": rows}).encode()
+                              "ts": int(ts_ms), "mediaMs": media_ms, "persons": rows}).encode()
         if self.hub is not None:
             self.hub.broadcast(channel, _frame_hdr(channel, payload))
 
     def _fuse_pose(self, channel: int, ts_ms: float, dets: np.ndarray) -> np.ndarray:
         """姿态融合(增强式, 不做删除):
-        1) 边缘检测(0.10~0.45)被姿态证实 → 提分至可建迹(召回↑, 背影/遮挡受益)
-        2) 姿态独有目标(检测完全漏掉) → 以0.5分注入(检出↑)
-        未被证实的低分检测保持原分 —— 无法建迹, 精确率不降."""
-        if not POSE_FUSE or channel not in POSE_CHANNELS or not len(dets):
-            # 无检测时仍可能需要注入姿态独有目标
-            if not POSE_FUSE or channel not in POSE_CHANNELS:
-                return dets
+        1) 用同帧或较早的姿态结果验证检测框，只调整置信度。
+        2) 仅用同帧姿态结果补充漏检人员的位置。"""
+        if not POSE_FUSE or channel not in POSE_CHANNELS:
+            return dets
         hist = self._pose_hist.get(channel)
         if not hist:
             return dets
-        # 取时间窗内最近一条姿态结果
-        ref = None
-        for pts, persons in reversed(hist):
-            if ts_ms - pts <= FUSE_WINDOW:
-                ref = persons
-                break
+        # 两路异步返回；即使姿态结果先到达，也可能来自较新的画面。
+        pose_ts, ref = max(
+            ((pts, persons) for pts, persons in hist.copy() if 0 <= ts_ms - pts <= FUSE_WINDOW),
+            key=lambda entry: entry[0],
+            default=(None, None),
+        )
         if ref is None or not len(ref):
             return dets
         pose_boxes = ref[:, :4]
@@ -538,6 +708,8 @@ class Detector:
                 iou = max(_iou(dets[i, :4], pb) for pb in pose_boxes)
                 if iou >= FUSE_IOU:
                     dets[i, 4] = min(0.50, s + 0.25)
+        if pose_ts != ts_ms:
+            return dets
         # 2) 姿态独有目标注入(需同时对照当帧检测 AND 已有轨迹,
         #    否则会给滑行中的既有轨迹注入平行新轨 → 重叠框)
         trk = self.trackers.get(channel)
@@ -567,32 +739,41 @@ class Detector:
 
     def process_dets(self, channel: int, ts_ms: float, dets: np.ndarray):
         """推理结果汇合点: 原生推理与容器CPU推理殊途同归 → 姿态融合 → 追踪 → 广播."""
+        if channel in self.streams:
+            self.streams[channel].receive(ts_ms, "dets", dets)
+            return
         dets = self._fuse_pose(channel, ts_ms, dets)
         trk = self.trackers.get(channel)
         if trk is None:
             trk = self.trackers[channel] = IoUTracker()
         with trk.lock:
             tracks = trk.update(dets)
-        self._stat_n[channel] = self._stat_n.get(channel, 0) + 1
+            boxes = trk.display_boxes(ts_ms, tracks)
+        self._publish(channel, ts_ms, boxes, sample=self._last.get(channel), sample_tracks=tracks)
+
+    def _publish(self, channel, ts_ms, boxes, *, media_ms=None, poses=None,
+                 sample=None, sample_tracks=None):
+        if poses is not None:
+            self._publish_pose(channel, ts_ms, poses, media_ms)
         payload = json.dumps({
             "type": "det", "ch": channel,
-            "ts": int(ts_ms),
+            "ts": int(ts_ms), "mediaMs": media_ms,
             "boxes": [[i, round(x, 4), round(y, 4), round(w, 4),
-                       round(hh, 4), round(s, 2)] for i, x, y, w, hh, s in tracks],
+                       round(hh, 4), round(s, 2)] for i, x, y, w, hh, s in boxes],
         }).encode()
         if self.hub is not None:
             self.hub.broadcast(channel, _frame_hdr(channel, payload))
-        # 数据采样: 帧/运动区域取自 submit 时存档(原生路径结果异步回来仍能对上帧)
-        if self.sampler.enabled:
-            last = self._last.get(channel)
-            if last is not None:
-                self.sampler.observe(channel, last[1], tracks, last[2] or [])
-        now = time.time()
-        if now - self._stat_t >= 2.0:
-            for ch, n in self._stat_n.items():
-                self.fps[ch] = round(n / (now - self._stat_t), 2)
-            self._stat_n.clear()
-            self._stat_t = now
+        if self.sampler.enabled and sample is not None:
+            self.sampler.observe(channel, sample[1], boxes if sample_tracks is None else sample_tracks,
+                                 sample[2] or [])
+        with self._stat_lock:
+            self._stat_n[channel] = self._stat_n.get(channel, 0) + 1
+            now = time.time()
+            if now - self._stat_t >= 2.0:
+                for ch, n in self._stat_n.items():
+                    self.fps[ch] = round(n / (now - self._stat_t), 2)
+                self._stat_n.clear()
+                self._stat_t = now
 
     def _worker(self):
         while True:

@@ -124,6 +124,9 @@
     <label class="lat hide-sm" title="缓冲延迟: 越大越流畅, 越小越实时">延迟 <b id="lat-val">10</b>s
       <input type="range" id="lat-slider" min="0" max="30" step="1" value="10"></label>
     <label class="lat hide-sm" title="框-画面相位校准: 框总在人后面调小, 框超前调大(±100ms/次)">框同步
+      <select class="mini" id="detoff-mode" aria-label="校准通道" hidden>
+        <option value="media">视频时间</option><option value="legacy">其余通道</option>
+      </select>
       <button class="mini" id="detoff-minus">−</button><b id="detoff-val">400</b><button class="mini" id="detoff-plus">+</button></label>
     <span class="sep hide-sm"></span>
     <span class="hide-sm">直播 <b id="live-count">0</b>/<span id="total-count">-</span></span>
@@ -154,13 +157,15 @@ let ws = null, reconnectDelay = 1000, modalCh = null, MODE = "h264";
 let latencyMs = +(localStorage.getItem("nvr-lat-v2") ?? 2) * 1000;
 let clockOffset = 0;          // 服务器时钟 - 本地 performance.now()
 // 框-画面同步微调(毫秒): 正值=框晚显示(人已走过), 负值=框早显示.
-// URL 参数 ?detoff=500 设置并记忆, 用于抵消 fMP4 分片缓冲带来的固定相位差
+// 视频时钟不需要补偿 fMP4 分片缓冲，与旧的墙钟校准分开保存。
 let detOffsetMs = +(localStorage.getItem("nvr-detoff") || 400);
+let mediaOffsetMs = +(localStorage.getItem("nvr-media-detoff") || 0);
 {
   const m = new URLSearchParams(location.search).get("detoff");
-  if (m !== null && !isNaN(+m)) {
-    detOffsetMs = +m;
+  if (m !== null && Number.isFinite(+m)) {
+    mediaOffsetMs = detOffsetMs = +m;
     localStorage.setItem("nvr-detoff", detOffsetMs);
+    localStorage.setItem("nvr-media-detoff", mediaOffsetMs);
   }
 }
 
@@ -188,10 +193,10 @@ const KP_EDGES = [[0,1],[0,2],[1,3],[2,4],[5,6],[5,7],[7,9],[6,8],[8,10],
 function buildGrid(channels) {
   tiles.forEach(t => {
     if (t.bitmap) t.bitmap.close();
-    if (t.objUrl) { try { URL.revokeObjectURL(t.objUrl); } catch (e) {} }
-    if (t.video) { try { t.video.src = ""; } catch (e) {} }
+    resetMse(t);
   });
   tiles.clear();
+  showDetoff();
   $("total-count").textContent = channels.length;
   const grid = $("grid");
   grid.innerHTML = "";
@@ -220,8 +225,8 @@ function buildGrid(channels) {
       buf: [], drawIdx: 0,
       // h264 MSE 模式
       video: null, ms: null, sb: null, mime: null, appendQ: [],
-      objUrl: null, rvfcOn: false, resyncAt: 0,
-      tracks: new Map(), detQ: [], poseQ: [],
+      objUrl: null, rvfcId: null, lastRvfc: -Infinity, resyncAt: 0,
+      mediaClock: false, tracks: new Map(), detFrames: [], poseFrames: [],
       boxCanvas: el.querySelector(".boxes"),
       nameEl: el.querySelector(".name"),
       fpsEl: el.querySelector(".fps"),
@@ -261,6 +266,7 @@ function buildGrid(channels) {
 
 function setTileMode(t, mode) {
   if (t.mode === mode) return;
+  if (t.mode === "h264") resetMse(t);
   t.mode = mode;
   const isVideo = mode === "h264";
   t.video.classList.toggle("hidden", !isVideo);
@@ -332,14 +338,28 @@ $("modal").addEventListener("click", e => { if (e.target === $("modal")) closeMo
 document.addEventListener("keydown", e => { if (e.key === "Escape") closeModal(); });
 
 // ---------- h264 MSE 管线 ----------
+function resetOverlays(t) {
+  t.detFrames.length = t.poseFrames.length = 0;
+  t.tracks.clear();
+  t.mediaClock = false;
+  t.lastRvfc = -Infinity;
+  showDetoff();
+}
+
 function resetMse(t) {
+  resetOverlays(t);
+  if (t.rvfcId !== null) t.video.cancelVideoFrameCallback?.(t.rvfcId);
+  t.rvfcId = null;
   if (t.objUrl) { try { URL.revokeObjectURL(t.objUrl); } catch (e) {} }
-  t.objUrl = null; t.sb = null; t.appendQ = [];
-  if (t.video) { try { t.video.src = ""; } catch (e) {} }
+  t.objUrl = null; t.ms = null; t.sb = null; t.appendQ = [];
+  if (t.video.hasAttribute("src")) {
+    t.video.removeAttribute("src");
+    t.video.load();
+  }
 }
 
 function ensureMse(t, mime) {
-  if (t.sb && t.mime === mime) return;
+  if (t.ms && t.mime === mime) return;
   resetMse(t);
   t.mime = mime;
   const ms = new MediaSource();
@@ -347,15 +367,23 @@ function ensureMse(t, mime) {
   t.objUrl = URL.createObjectURL(ms);
   t.video.src = t.objUrl;
   ms.addEventListener("sourceopen", () => {
+    if (t.ms !== ms) return;
     try {
       t.sb = ms.addSourceBuffer(mime);
       t.sb.mode = "segments";
       t.sb.addEventListener("error", () => requestResync(t));
-      // 渲染帧计数(用于fps显示)
-      if (!t.rvfcOn && typeof t.video.requestVideoFrameCallback === "function") {
-        t.rvfcOn = true;
-        const cb = () => { t.frames++; t.video.requestVideoFrameCallback(cb); };
-        t.video.requestVideoFrameCallback(cb);
+      // 用浏览器提交显示的这一帧取框，暂停、变速、跳转均跟随视频。
+      if (typeof t.video.requestVideoFrameCallback === "function") {
+        const cb = (now, meta) => {
+          if (t.ms !== ms) return;
+          t.frames++;
+          t.rvfcId = t.video.requestVideoFrameCallback(cb);
+          if (t.mediaClock && Number.isFinite(meta.mediaTime)) {
+            t.lastRvfc = now;
+            renderOverlays(t, Math.round(meta.mediaTime * 1000) - mediaOffsetMs);
+          }
+        };
+        t.rvfcId = t.video.requestVideoFrameCallback(cb);
       }
       pumpAppend(t);
     } catch (e) { requestResync(t); }
@@ -364,13 +392,14 @@ function ensureMse(t, mime) {
 
 function pumpAppend(t) {
   if (!t.sb || t.sb.updating || !t.appendQ.length) return;
+  const sb = t.sb;
   const data = t.appendQ.shift();
-  const done = () => { t.sb.removeEventListener("updateend", done); pumpAppend(t); };
-  t.sb.addEventListener("updateend", done);
+  const done = () => { if (t.sb === sb) pumpAppend(t); };
+  sb.addEventListener("updateend", done, {once: true});
   try {
-    t.sb.appendBuffer(data);
+    sb.appendBuffer(data);
   } catch (e) {
-    t.sb.removeEventListener("updateend", done);
+    sb.removeEventListener("updateend", done);
     if (e.name === "QuotaExceeded") {
       try { if (!t.sb.updating) t.sb.remove(0, 2); } catch (_) {}
       t.appendQ.unshift(data);
@@ -469,15 +498,25 @@ latSlider.addEventListener("input", () => {
 
 // 框-画面相位微调(±100ms): 框总在人后面 → 点"−"; 框超前 → 点"+"
 const detoffVal = $("detoff-val");
-function showDetoff() { detoffVal.textContent = Math.round(detOffsetMs); }
-$("detoff-minus").addEventListener("click", () => {
-  detOffsetMs = Math.max(-1000, detOffsetMs - 100);
-  localStorage.setItem("nvr-detoff", detOffsetMs); showDetoff();
-});
-$("detoff-plus").addEventListener("click", () => {
-  detOffsetMs = Math.min(1500, detOffsetMs + 100);
-  localStorage.setItem("nvr-detoff", detOffsetMs); showDetoff();
-});
+const detoffMode = $("detoff-mode");
+detoffMode.addEventListener("change", () => showDetoff());
+function showDetoff(delta = 0) {
+  const synced = [...tiles.values()].filter(t => t.mediaClock);
+  detoffMode.hidden = synced.length === 0;
+  detoffMode.options[0].textContent = synced.map(t => "CH" + String(t.ch).padStart(2, "0")).join(", ");
+  const media = synced.length && detoffMode.value === "media";
+  let value = media ? mediaOffsetMs : detOffsetMs;
+  if (delta) {
+    value = Math.max(-1000, Math.min(1500, value + delta));
+    if (media) mediaOffsetMs = value;
+    else detOffsetMs = value;
+    localStorage.setItem(media ? "nvr-media-detoff" : "nvr-detoff", value);
+  }
+  detoffVal.textContent = Math.round(value);
+  detoffVal.title = media ? "视频时间校准 (ms)" : "旧版时间校准 (ms)";
+}
+$("detoff-minus").addEventListener("click", () => showDetoff(-100));
+$("detoff-plus").addEventListener("click", () => showDetoff(100));
 showDetoff();
 
 function setConn(ok) {
@@ -516,19 +555,14 @@ function connect() {
     } else if (kind === 3) {               // JSON 控制: mime 通告 / 检测结果
       const m = JSON.parse(new TextDecoder().decode(ev.data.slice(3)));
       if (m.type === "mime") { setTileMode(t, "h264"); ensureMse(t, m.mime); }
-      else if (m.type === "pose" && Array.isArray(m.persons)) {
-        t.poseQ.push({t: (m.ts || 0) - clockOffset, persons: m.persons});
-        if (t.poseQ.length > 80) t.poseQ.shift();
-      }
-      else if (m.type === "det" && Array.isArray(m.boxes)) {
-        // 检测帧是实时计算的, 而视频有 latencyMs 缓冲延迟:
-        // 先入队, 由绘制循环在 (检测时刻 + 延迟) 才套用, 保证框与画面同一时间轴
-        t.detQ.push({t: (m.ts || 0) - clockOffset, boxes: m.boxes});
-        if (t.detQ.length > 400) t.detQ.shift();
+      else if ((m.type === "pose" && Array.isArray(m.persons)) ||
+               (m.type === "det" && Array.isArray(m.boxes))) {
+        bufferOverlay(t, m);
       }
     } else if (kind === 0) {               // fMP4 init 段
       setTileMode(t, "h264");
-      if (t.sb) resetMse(t);               // 流重启: 干净重建 MSE
+      if (t.sb || t.appendQ.length) resetMse(t);
+      else resetOverlays(t);               // 新流的媒体时间可能重新从 0 开始
       if (t.mime) ensureMse(t, t.mime);
       t.appendQ.push(ev.data.slice(3));
       pumpAppend(t);
@@ -547,7 +581,7 @@ function connect() {
   ws.onerror = () => ws.close();
 }
 
-// ---------- 人体追踪框绘制(检测2fps, 插值平滑到视频帧率) ----------
+// ---------- 人体追踪框绘制 ----------
 function containRect(cw, ch, vw, vh) {
   const s = Math.min(cw / vw, ch / vh);
   const w = vw * s, h = vh * s;
@@ -574,9 +608,7 @@ function drawBoxesOn(t, boxCanvas, mediaEl) {
   if (!mb.width || !mb.height) return;
   const fit = containRect(mb.width, mb.height, vw, vh);
   const r = {x: mb.left - cb.left + fit.x, y: mb.top - cb.top + fit.y, w: fit.w, h: fit.h};
-  const now = performance.now();
   t.tracks.forEach((tr, id) => {
-    if (!tr.traj || !tr.traj.length || tr.stale) return;   // 超时轨迹不画
     const x = r.x + tr.x * r.w, y = r.y + tr.y * r.h;
     const w = tr.w * r.w, h = tr.h * r.h;
     const hue = (id * 137) % 360;
@@ -592,17 +624,14 @@ function drawBoxesOn(t, boxCanvas, mediaEl) {
     ctx.fillRect(x, ty, tw, 16);
     ctx.fillStyle = "#fff";
     ctx.fillText(label, x + 5, ty + 12);
-    // 姿态骨架(1.5秒内的姿态结果): 关键点随轨迹速度外推同步移动,
-    // 消除"框在滑动而骨架按5.5fps跳变拖在后"的错位
-    if (tr.kps && tr.kpSeen && now - tr.kpSeen < 1500) {
-      let sdx = 0, sdy = 0;
-      if (tr.kpBox) {
-        sdx = (tr.x + tr.w / 2) - (tr.kpBox[0] + tr.kpBox[2]) / 2;
-        sdy = (tr.y + tr.h / 2) - (tr.kpBox[1] + tr.kpBox[3]) / 2;
-      }
-      const kp = i => ({x: r.x + (tr.kps[i*3] + sdx) * r.w,
-                        y: r.y + (tr.kps[i*3+1] + sdy) * r.h,
-                        ok: tr.kps[i*3+2] > 0.3});
+    // 将最近的同一人姿态平移到插值后的框中心。
+    if (tr.pose) {
+      const p = tr.pose;
+      const sdx = (tr.x + tr.w / 2) - (p[0] + p[2]) / 2;
+      const sdy = (tr.y + tr.h / 2) - (p[1] + p[3]) / 2;
+      const kp = i => ({x: r.x + (p[5+i*3] + sdx) * r.w,
+                        y: r.y + (p[6+i*3] + sdy) * r.h,
+                        ok: p[7+i*3] > 0.3});
       ctx.lineWidth = 2;
       ctx.strokeStyle = `hsl(${hue} 90% 75%)`;
       for (const [a, b] of KP_EDGES) {
@@ -625,85 +654,105 @@ function drawBoxesOn(t, boxCanvas, mediaEl) {
   });
 }
 
+// 返回不晚于播放头的最后一帧。检测和姿态异步返回，按时间排序而非到达顺序。
+function frameIndex(frames, ts) {
+  let lo = 0, hi = frames.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (frames[mid].t <= ts) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo - 1;
+}
+
+function bufferOverlay(t, m) {
+  const media = t.mode === "h264" && Number.isFinite(m.mediaMs);
+  if (media && !t.mediaClock) {
+    resetOverlays(t);
+    t.mediaClock = true;
+    showDetoff();
+  }
+  // 已启用媒体时间的流不混入缺少 PTS 的消息，下一次 init/模式切换时重选时钟。
+  if (t.mediaClock !== media) return;
+  const ts = media ? m.mediaMs : m.ts - clockOffset;
+  if (!Number.isFinite(ts)) return;
+  const frames = m.type === "det" ? t.detFrames : t.poseFrames;
+  const i = frameIndex(frames, ts);
+  if (frames[i]?.t === ts) return;
+  const entry = {t: ts};
+  if (m.type === "pose") {
+    entry.persons = m.persons;
+  } else {
+    const previous = frames[i];
+    // 媒体时钟通道已在追踪器内平滑宽高，避免重复滤波导致变形滞后。
+    const weight = !media && previous ? 1 - Math.exp(-(ts - previous.t) / 125) : 1;
+    entry.boxes = new Map();
+    for (const [id, x, y, w, h, s] of m.boxes) {
+      const prior = previous?.boxes.get(id);
+      const width = prior ? prior.w + (w - prior.w) * weight : w;
+      const height = prior ? prior.h + (h - prior.h) * weight : h;
+      // 平滑宽高的短时波动，框中心仍取当帧检测中心。
+      entry.boxes.set(id, {x: x + (w - width) / 2, y: y + (h - height) / 2, w: width, h: height, s});
+    }
+  }
+  frames.splice(i + 1, 0, entry);
+  // 覆盖 30 秒播放缓冲和手动微调。
+  const cutoff = frames[frames.length - 1].t - 32000;
+  while (frames[0].t < cutoff || frames.length > 1024) frames.shift();
+}
+
+function attachPoses(t, playhead) {
+  const pose = t.poseFrames[frameIndex(t.poseFrames, playhead)];
+  if (!pose || playhead - pose.t > 500) return;
+  // 姿态按采样时的框确定 ID，随后只跟随该 ID，避免将未来动作画到过去的视频上。
+  const ref = t.detFrames[frameIndex(t.detFrames, pose.t)];
+  if (!ref || pose.t - ref.t > 250) return;
+  for (const p of pose.persons) {
+    if (p.length < 56) continue;
+    let bestId, bestIou = 0.25;
+    ref.boxes.forEach((box, id) => {
+      const iou = boxIou(p[0], p[1], p[2], p[3], box.x, box.y, box.x + box.w, box.y + box.h);
+      if (iou > bestIou) { bestIou = iou; bestId = id; }
+    });
+    const track = t.tracks.get(bestId);
+    if (track && (!track.pose || track.pose[4] < p[4])) track.pose = p;
+  }
+}
+
+function renderOverlays(t, playhead) {
+  const index = frameIndex(t.detFrames, playhead);
+  const frame = t.detFrames[index], next = t.detFrames[index + 1];
+  t.tracks.clear();
+  if (frame && playhead - frame.t <= 1600) {
+    const span = next ? next.t - frame.t : 0;
+    const fraction = span > 0 && span <= 650 ? (playhead - frame.t) / span : 0;
+    frame.boxes.forEach((a, id) => {
+      // 每条检测消息都是完整快照。只在相邻两帧都存在时插值同一 ID。
+      const b = next?.boxes.get(id) || a;
+      t.tracks.set(id, {
+        x: a.x + (b.x - a.x) * fraction, y: a.y + (b.y - a.y) * fraction,
+        w: a.w + (b.w - a.w) * fraction, h: a.h + (b.h - a.h) * fraction, s: a.s,
+      });
+    });
+    if (t.tracks.size && t.poseFrames.length) attachPoses(t, playhead);
+  }
+  drawBoxesOn(t, t.boxCanvas, t.mode === "h264" ? t.video : t.canvas);
+  if (modalCh === t.ch) drawBoxesOn(t, $("modal-boxes"), t.mode === "h264" ? t.video : modalCanvas);
+}
+
 setInterval(() => {
   const now = performance.now();
   tiles.forEach(t => {
     if (!t.mode) return;
-    // 姿态结果: 急切入缓存, 匹配到 IoU 最大的轨迹(骨架跟随同一ID)
-    while (t.poseQ.length) {
-      const pm = t.poseQ.shift();
-      for (const p of pm.persons) {
-        if (p.length < 56) continue;
-        let best = null, bestIou = 0.25;
-        t.tracks.forEach(tr => {
-          if (!tr.traj || !tr.traj.length) return;
-          const c = tr.traj[tr.traj.length - 1];
-          const iou = boxIou(p[0], p[1], p[2], p[3],
-                             c.x, c.y, c.x + c.w, c.y + c.h);
-          if (iou > bestIou) { bestIou = iou; best = tr; }
-        });
-        if (best) { best.kps = p.slice(5); best.kpBox = p.slice(0, 4); best.kpSeen = now; }
-      }
+    if (!t.mediaClock) {
+      renderOverlays(t, now - latencyMs - detOffsetMs);
+    } else if (now - t.lastRvfc > 250) {
+      // 浏览器没有视频帧回调或回调中断时，仍使用实际播放时间。
+      const ts = t.video.readyState >= 2 ? Math.round(t.video.currentTime * 1000) : -Infinity;
+      renderOverlays(t, ts - mediaOffsetMs);
     }
-    // 检测结果急切入轨(数据比显示时刻早约"延迟"秒, 缓存里天然有"未来"),
-    // 播放头走到哪就在相邻两样本间插值 —— 零速度估计误差, 恒零跟随滞后
-    while (t.detQ.length) {
-      const m = t.detQ.shift();
-      for (const [id, x, y, w, h, s] of m.boxes) {
-        let tr = t.tracks.get(id);
-        if (!tr) { tr = {x, y, w, h, traj: []}; t.tracks.set(id, tr); }
-        tr.traj.push({ts: m.t + detOffsetMs, x, y, w, h, s});
-      }
-    }
-    const T = now - latencyMs;
-    t.tracks.forEach(tr => {
-      const tj = tr.traj;
-      if (!tj || !tj.length) { tr.stale = true; return; }
-      while (tj.length > 2 && tj[1].ts < T - 1500) tj.shift();
-      while (tj.length > 40) tj.shift();
-      const last = tj[tj.length - 1];
-      tr.stale = T - last.ts > 1600;          // 显示时间轴上的过期判定
-      if (T >= last.ts) {
-        // 超出最新样本(检测短暂缺席): 用最近两样本斜率外推, 上限300ms
-        const prev = tj[tj.length - 2];
-        if (prev && T - last.ts <= 300 && last.ts > prev.ts) {
-          const f = (T - last.ts) / Math.max(1, last.ts - prev.ts);
-          tr.x = last.x + (last.x - prev.x) * Math.min(f, 2.5);
-          tr.y = last.y + (last.y - prev.y) * Math.min(f, 2.5);
-          tr.w = last.w; tr.h = last.h;
-        } else {
-          tr.x = last.x; tr.y = last.y; tr.w = last.w; tr.h = last.h;
-        }
-        tr.s = last.s;
-      } else {
-        // 播放头在样本区间内: 找到包夹的两个样本插值(核心!)
-        let i = tj.length - 1;
-        while (i > 0 && tj[i].ts > T) i--;
-        const a = tj[i], b = tj[i + 1];
-        if (b) {
-          const f = (T - a.ts) / Math.max(1, b.ts - a.ts);
-          tr.x = a.x + (b.x - a.x) * f;
-          tr.y = a.y + (b.y - a.y) * f;
-          tr.w = a.w + (b.w - a.w) * f;
-          tr.h = a.h + (b.h - a.h) * f;
-          tr.s = b.s;
-        } else {
-          tr.x = a.x; tr.y = a.y; tr.w = a.w; tr.h = a.h; tr.s = a.s;
-        }
-      }
-      tr.tw = tr.w; tr.th = tr.h;   // 兼容骨架位移计算
-    });
-    // 清理过期轨迹(按显示时间轴)
-    t.tracks.forEach((tr, id) => {
-      const tj = tr.traj;
-      if (!tj || !tj.length ||
-          T - tj[tj.length - 1].ts > 3000) t.tracks.delete(id);
-    });
-    // 放大层里 jpeg 模式显示的是 modal-canvas(不是缩略图里那个 canvas), 画框要按它的位置换算
-    drawBoxesOn(t, t.boxCanvas, t.mode === "h264" ? t.video : t.canvas);
-    if (modalCh === t.ch) drawBoxesOn(t, $("modal-boxes"), t.mode === "h264" ? t.video : modalCanvas);
   });
-}, 100);
+}, 50);
 
 // ---------- 每秒状态刷新(两种模式统一) ----------
 setInterval(() => {
