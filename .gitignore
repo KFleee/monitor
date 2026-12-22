@@ -14,6 +14,7 @@ nvr-web/models/*
 
 # 采集的训练数据(图像不入库)
 nvr-web/dataset/
+nvr-web/dataset-labeled/
 
 # 系统
 .DS_Store
