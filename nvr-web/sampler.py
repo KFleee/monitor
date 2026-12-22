@@ -47,6 +47,18 @@ class Sampler:
         self.neg_max_per_ch = int(os.environ.get("SAMPLE_NEG_MAX_PER_CH", "30"))
         self.max_per_day = int(os.environ.get("SAMPLE_MAX_PER_DAY", "150"))
         self.max_total = int(os.environ.get("SAMPLE_MAX_TOTAL", "30000"))
+        # 通道采样时段限制: SAMPLE_TIME_WINDOWS="5:3-4,8:0-6" 表示 ch05 仅 3-4 点、
+        # ch08 仅 0-6 点采集(本地时间, 闭区间), 其余通道不受限
+        self._hour_windows: dict[int, set] = {}
+        for part in os.environ.get("SAMPLE_TIME_WINDOWS", "").split(","):
+            part = part.strip()
+            if ":" in part and "-" in part:
+                try:
+                    ch_s, rng = part.split(":")
+                    lo, hi = rng.split("-")
+                    self._hour_windows[int(ch_s)] = set(range(int(lo), int(hi) + 1))
+                except ValueError:
+                    print(f"[sampler] SAMPLE_TIME_WINDOWS 格式错误: {part}", flush=True)
         self._dirs: dict[str, str] = {}
         self._st: dict[int, dict] = {}   # ch -> 各源上次保存时刻/当日计数/缩略图
         self._total = 0
@@ -66,7 +78,9 @@ class Sampler:
         print(f"[sampler] 数据采集开启: {self.root} | pos间隔={self.pos_interval:.0f}s "
               f"motion冷却={self.motion_cooldown:.0f}s neg间隔={self.neg_interval:.0f}s | "
               f"每通道上限{self.max_per_ch}(pos+motion)/{self.neg_max_per_ch}(neg) "
-              f"日限{self.max_per_day} 总量{self.max_total}", flush=True)
+              f"日限{self.max_per_day} 总量{self.max_total}"
+              + (f" | 时段限制: {os.environ.get('SAMPLE_TIME_WINDOWS')}"
+                 if self._hour_windows else ""), flush=True)
 
     # ---- detector 管线逐帧调用(frame=检测分辨率原图, tracks=归一化xywh轨迹,
     #      motion=帧差运动区域[像素xyxy], 可为空) ----
@@ -80,6 +94,10 @@ class Sampler:
                 print(f"[sampler] ch{ch} 保存失败: {e}", flush=True)
 
     def _observe(self, ch, frame, tracks, motion, now):
+        # 通道时段限制(如 ch05 仅凌晨 3-4 点): 窗口外整帧跳过
+        win = self._hour_windows.get(ch)
+        if win is not None and time.localtime(now).tm_hour not in win:
+            return
         st = self._st.get(ch)
         if st is None:
             st = self._st[ch] = {"pos": 0.0, "motion": 0.0, "neg": 0.0,
