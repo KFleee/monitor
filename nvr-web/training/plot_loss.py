@@ -29,7 +29,8 @@ def plot_loss(run: Path) -> None:
     title = "YOLO26s   人体检测损失" if zh else "YOLO26s   Person detection loss"
     fig.text(.08, .906, title, color=ink, fontproperties=face, fontsize=17)
     status = f"第 {epochs[-1]} 轮" if zh else f"Epoch {epochs[-1]}"
-    phase = ("全量微调" if stage2 else "冻结前 10 层") if zh else ("Unfrozen" if stage2 else "Frozen 0–9")
+    frozen = rows[-1]["stage"] == "stage1"
+    phase = ("冻结前 10 层" if frozen else "全量微调") if zh else ("Frozen 0–9" if frozen else "Unfrozen")
     fig.text(.97, .912, f"{status}   ·   {phase}", ha="right", fontproperties=face,
              fontsize=11, color=muted)
 

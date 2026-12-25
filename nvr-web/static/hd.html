@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>主码流高清预览 (1080p 关键帧, 2fps)</title>
+<style>
+  body { background:#111; color:#ddd; font-family:-apple-system,sans-serif; margin:16px; }
+  h1 { font-size:16px; font-weight:500; }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+  .cell { background:#000; border:1px solid #333; }
+  .cell img { width:100%; display:block; }
+  .cell .bar { padding:4px 8px; font-size:12px; color:#9c9; }
+  a { color:#7ab; }
+  #st { font-size:12px; color:#888; }
+</style>
+</head>
+<body>
+<h1>主码流高清预览 — ch02 / ch05 / ch06 / ch09（1080p 关键帧，每 0.5s 刷新）</h1>
+<div id="st">加载中…</div>
+<div class="grid" id="grid"></div>
+<p><a href="/">← 返回监控墙</a>　注: 关键帧来自主码流 I 帧(最高画质), 非完整视频流</p>
+<script>
+const CHS = [2, 5, 6, 9];
+const grid = document.getElementById('grid');
+const imgs = {};
+for (const ch of CHS) {
+  const cell = document.createElement('div');
+  cell.className = 'cell';
+  cell.innerHTML = `<div class="bar">ch${String(ch).padStart(2,'0')} <span id="t${ch}"></span></div>`;
+  const img = document.createElement('img');
+  img.alt = `ch${ch}`;
+  cell.appendChild(img);
+  grid.appendChild(cell);
+  imgs[ch] = img;
+}
+function refresh() {
+  const t = Date.now();
+  let ok = 0;
+  for (const ch of CHS) {
+    const img = imgs[ch];
+    const probe = new Image();
+    probe.onload = () => {
+      img.src = probe.src;
+      ok++;
+      document.getElementById('t' + ch).textContent = `${Date.now() - t > 2000 ? '' : ''}✓`;
+    };
+    probe.onerror = () => { document.getElementById('t' + ch).textContent = '× 无帧'; };
+    probe.src = `/api/hd/${ch}.jpg?t=${t}`;
+  }
+  document.getElementById('st').textContent = `刷新 ${new Date().toLocaleTimeString()} · 在线 ${ok}/4`;
+}
+refresh();
+setInterval(refresh, 500);
+</script>
+</body>
+</html>

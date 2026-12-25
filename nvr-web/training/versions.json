@@ -1,0 +1,110 @@
+{
+  "model": "YOLO26s",
+  "deployed": "v2",
+  "compare_training_sets": [
+    "v2"
+  ],
+  "compare_base_weights": [
+    "v3"
+  ],
+  "input_comparisons": {
+    "v3": {
+      "split_manifest": "training-output/v3-prep/split.csv",
+      "split_sha256": "c414aa053eb1a7f8aeb808e0052ccf37019a6902dc106a1cc4206627ff547b1e",
+      "hd_size": [1920, 1080],
+      "stream_size": [640, 480],
+      "simulate_probability": 0.5,
+      "blur_probability": 0.3,
+      "jpeg_probability": 0.5,
+      "jpeg_quality": [65, 90]
+    }
+  },
+  "versions": {
+    "base": {
+      "parent": null,
+      "weights": "models/yolo26s.pt",
+      "sha256": "646f8bc3fe0a656803d95c294f7852321748cb29d13466a1af8862e2db384a1b"
+    },
+    "v1": {
+      "parent": "base",
+      "selected": "two_stage",
+      "weights": "models/yolo26s_person_r1_640.pt",
+      "sha256": "658705d539d8de6084ab3d166504225ab9829b04013f4f8b5473e8cc3a419a90",
+      "run": "training-output/round1",
+      "dataset": "training-output/v1/dataset",
+      "manifest_sha256": "5379488afe96a0dc6f4942136f560ed5cb1499546e715e01e663a33b37ce7308",
+      "trained_best_sha256": "451a0129c8cfddad7caaf5ffb9215b52df4842f97fd580a680e9591eb04a9239",
+      "stages": [
+        {
+          "stage": "stage1",
+          "freeze": 10,
+          "epochs": 15,
+          "best_epoch": 10
+        },
+        {
+          "stage": "stage2",
+          "freeze": 0,
+          "epochs": 34,
+          "best_epoch": 24
+        }
+      ],
+      "val_map50_95": 0.52699,
+      "test_at_040": {
+        "images": 183,
+        "tp": 146,
+        "fp": 7,
+        "fn": 12,
+        "empty": 96,
+        "false_alarm_images": 1,
+        "precision": 0.954248366013072,
+        "recall": 0.9240506329113924,
+        "false_alarm_rate": 0.010416666666666666
+      },
+      "exports": {
+        "models/yolo26s_person_r1_640.onnx": "978799d39fc41857d649f10df96655c2135dd351920c540112093f4e4554afbc",
+        "models/yolo26s_person_r1_640.mlpackage/Data/com.apple.CoreML/model.mlmodel": "4f876d14e28d50e1ecd9c1ab5317077e00ab239b892362050327bbe283d1302e",
+        "models/yolo26s_person_r1_640.mlpackage/Data/com.apple.CoreML/weights/weight.bin": "6571554860912e484b280fc00531d4ecbf91f4e1e2199a55f39b88d4fdbe533e",
+        "models/yolo26s_person_r1_640.mlpackage/Manifest.json": "44455898617e6f3f1084d3dbf7bca6b0d7f713132a34eba3c9e034ff4345e119"
+      },
+      "deployed_onnx_sha256": "555b31f932373a21e31d504de73591f58bfa8367120e91ccefc6cd0e41e579e7"
+    },
+    "v2": {
+      "parent": "v1",
+      "selected": "combined_full",
+      "weights": "models/yolo26s_person_v2_640.pt",
+      "sha256": "3b6f88b441ec55f0ecacc5d83d05c7d325988e36cf8920e1a872f57b738c8822",
+      "run": "training-output/v2",
+      "dataset": "training-output/v2/dataset",
+      "manifest_sha256": "9cd159ff55c229fb2d34ac919e49f0d706828920593b9bd458fbd4aa3bd8a385",
+      "val_map50_95": 0.4869747991927583,
+      "test_at_040": {
+        "images": 287,
+        "tp": 897,
+        "fp": 40,
+        "fn": 63,
+        "empty": 114,
+        "false_alarm_images": 2,
+        "precision": 0.9573105656350054,
+        "recall": 0.934375,
+        "false_alarm_rate": 0.017543859649122806
+      },
+      "trained_best_sha256": "ff8c9f8bc8d590eb90c74f250751746dd658d2fe42139922ba162721fb7ee52a",
+      "trained_best": "training-output/v2/combined_full/unfrozen/weights/best.pt",
+      "stages": [
+        {
+          "stage": "unfrozen",
+          "freeze": 0,
+          "epochs": 55,
+          "best_epoch": 47
+        }
+      ],
+      "exports": {
+        "models/yolo26s_person_v2_640.onnx": "afb48976687a4738515cb477eb685dae365f55f6973b890a6ef2587d8e950c56",
+        "models/yolo26s_person_v2_640.mlpackage/Data/com.apple.CoreML/model.mlmodel": "38168e37188592f689533449816d9ae6194c84f316170a296b0a5f5bd076032f",
+        "models/yolo26s_person_v2_640.mlpackage/Data/com.apple.CoreML/weights/weight.bin": "63097b77bc7b12a38f64a89837183fe9e8549be8481d6c6c6b22a6b0b0676aee",
+        "models/yolo26s_person_v2_640.mlpackage/Manifest.json": "ef9eb66797452d1c92425252a8cbfc171bf63346405b8487e645ce1f77d9cd44"
+      },
+      "deployed_onnx_sha256": "afb48976687a4738515cb477eb685dae365f55f6973b890a6ef2587d8e950c56"
+    }
+  }
+}

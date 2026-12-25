@@ -39,6 +39,18 @@ assert.deepEqual(gap(166), [], "不能填补空快照");
 assert.equal(replay([.1, .106, .2], times, [1, 1, 2])(67)[0], .106);
 assert.equal(replay([.1, .106, .2], [0, 67, 500])(67)[0], .106);
 
+// JPEG 用图像帧头时间，不能再减去浏览器与服务端的时钟差。
+const jpeg = {mode: "jpeg", ch: 16, tracks: new Map(), detFrames: [], poseFrames: [], mediaClock: false};
+ctx.resetOverlays = t => { t.detFrames.length = t.poseFrames.length = 0; };
+ctx.clockOffset = 12345;
+for (const [i, x] of [.1, .106, .1].entries()) {
+  const ts = 1700000000000 + 67*i;
+  ctx.bufferOverlay(jpeg, {type: "det", ts, mediaMs: ts, boxes: [[1, x, .1, .1, .3, .9]]});
+}
+assert.equal(jpeg.mediaClock, true);
+ctx.renderOverlays(jpeg, 1700000000067);
+assert.ok(Math.abs(jpeg.tracks.get(1).x - .103) < 1e-9);
+ctx.clockOffset = 0;
 
 // CH02 抽查时视频尾部比最新检测快 2.447 秒。追帧时必须保留可用结果。
 const end = 1036.980, latest = 1034.533;

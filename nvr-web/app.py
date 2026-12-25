@@ -37,10 +37,11 @@ import cv2  # noqa: E402  (jpeg 回退模式使用)
 import numpy as np  # noqa: E402
 import uvicorn  # noqa: E402
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect  # noqa: E402
-from fastapi.responses import FileResponse, JSONResponse  # noqa: E402
+from fastapi.responses import FileResponse, JSONResponse, Response  # noqa: E402
+from pathlib import Path  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 
-from detector import (DET, DETECT_FPS, CAPTURE_WIDTH,  # noqa: E402
+from detector import (CHANNELS, DET, DETECT_FPS, CAPTURE_WIDTH,  # noqa: E402
                       DETECT_CHANNELS_HIGH, DETECT_FPS_HIGH,
                       POSE_CHANNELS, POSE_EVERY)
 
@@ -56,14 +57,6 @@ STREAM_MODE = os.environ.get("STREAM_MODE", "h264").lower()
 FFMPEG_BIN = os.environ.get("FFMPEG_BIN", "ffmpeg")
 
 
-def _channels_from_env():
-    raw = os.environ.get("CHANNELS", "").strip()
-    if raw:
-        return [int(c) for c in raw.split(",") if c.strip()]
-    return list(range(1, 17))
-
-
-CHANNELS = _channels_from_env()
 STREAM_FPS = float(os.environ.get("STREAM_FPS", "6"))
 JPEG_QUALITY = int(os.environ.get("JPEG_QUALITY", "70"))
 IDLE_STOP = int(os.environ.get("IDLE_STOP", "300"))
@@ -215,6 +208,22 @@ class ChannelWorker(threading.Thread):
                     "-f", "rawvideo", f"pipe:{det_fd}"]
         return cmd
 
+    def _reset_tracking(self):
+        self._fcnt = 0
+        if self.channel in DET.streams:
+            DET.streams[self.channel].reset()
+
+    def _submit_frame(self, frame, ts_ms, media_ms):
+        # 两种视频入口共用抽帧计数和时间戳，确保同一帧的检测、姿态能配对。
+        ts_ms = max(ts_ms, self._last_det_ts + 1)
+        self._last_det_ts = ts_ms
+        pose_due = self.channel in POSE_CHANNELS and (self._fcnt + 1) % POSE_EVERY == 0
+        DET.submit(self.channel, frame, ts_ms, media_ms=media_ms, pose_due=pose_due,
+                   detail_due=self._fcnt % 5 == 0)
+        self._fcnt += 1
+        if pose_due:
+            DET.submit_pose(self.channel, frame, ts_ms)
+
     def _feed_detector(self, chunk: bytes):
         """切分 rawvideo 字节流为帧并送检测(必须用 bytearray, bytes拼接是O(n²)拷贝)."""
         self._raw_buf += chunk          # bytearray 均摊追加
@@ -226,19 +235,13 @@ class ChannelWorker(threading.Thread):
         off = 0
         while len(self._raw_buf) - off >= s:
             # 同一管道批次可包含多帧，每帧的检测和姿态共用一个唯一时间戳。
-            ts_ms = max(time.time_ns() // 1_000_000, self._last_det_ts + 1)
-            self._last_det_ts = ts_ms
+            ts_ms = time.time_ns() // 1_000_000
             frame = np.frombuffer(
                 self._raw_buf[off:off + s], np.uint8).reshape(
                 self._frame_h, self._frame_w, 3)
             # 同批出管的帧可能只差 1 ms，播放和运动估计使用 fps 滤镜输出时间。
             media_ms = round(self._fcnt * 1000 / self._det_fps)
-            pose_due = self.channel in POSE_CHANNELS and (self._fcnt + 1) % POSE_EVERY == 0
-            DET.submit(self.channel, frame, ts_ms, media_ms=media_ms, pose_due=pose_due,
-                       detail_due=self._fcnt % 5 == 0)
-            self._fcnt += 1
-            if pose_due:
-                DET.submit_pose(self.channel, frame, ts_ms)
+            self._submit_frame(frame, ts_ms, media_ms)
             off += s
         if off:
             del self._raw_buf[:off]     # 原地丢弃已消费部分
@@ -268,9 +271,7 @@ class ChannelWorker(threading.Thread):
                 if det_w is not None:
                     os.close(det_w)          # 父进程只保留读端
             self._raw_buf = bytearray()
-            self._fcnt = 0
-            if self.channel in DET.streams:
-                DET.streams[self.channel].reset()
+            self._reset_tracking()
             self._frame_stride = None
             sel = selectors.DefaultSelector()
             sel.register(self.proc.stdout, selectors.EVENT_READ, "fmp4")
@@ -374,7 +375,9 @@ class ChannelWorker(threading.Thread):
             self._fail_logged = False
             self.online = True
             last_encode = 0.0
-            last_submit = 0.0
+            self._reset_tracking()
+            next_submit = 0.0
+            detect = DET.accepts(self.channel) or (DET.enabled and self.channel in POSE_CHANNELS)
             while not self._halt.is_set():
                 ok, frame = cap.read()
                 if not ok:
@@ -382,9 +385,15 @@ class ChannelWorker(threading.Thread):
                 now = time.time()
                 self.last_data = now
                 # 检测采样(HEVC 回退通道同样有人体追踪)
-                if DET.enabled and now - last_submit >= 1.0 / DETECT_FPS:
-                    last_submit = now
-                    DET.submit(self.channel, frame, now * 1000)
+                if detect and now >= next_submit:
+                    interval = 1.0 / self._det_fps
+                    next_submit = (now if now - next_submit >= interval else next_submit) + interval
+                    # JPEG 的播放时间就是帧头中的采集时间。只缩放推理副本。
+                    ts_ms = int(now * 1000)
+                    h, w = frame.shape[:2]
+                    sample = frame if w == CAPTURE_WIDTH else cv2.resize(
+                        frame, (CAPTURE_WIDTH, max(2, round(h * CAPTURE_WIDTH / w / 2) * 2)))
+                    self._submit_frame(sample, ts_ms, ts_ms)
                 if now - last_encode < self._interval:
                     continue
                 last_encode = now
@@ -586,6 +595,27 @@ async def channels():
             "viewers": viewers,
         })
     return {"nvr": NVR_HOST, "mode": STREAM_MODE, "channels": out}
+
+
+@app.get("/api/hd/{ch}.jpg")
+def hd_snapshot(ch: int):
+    """主码流关键帧(.hd/chXX.jpg, 宿主机 run_hd_capture.sh 持续刷新, 1920×1080).
+    供 HD 效果测试页轮询; 文件不存在/过期返回 404, 前端保持上一帧.
+    先整体读入内存再返回: ffmpeg -update 1 在并发覆盖写, FileResponse 的
+    stat 先行会导致 Content-Length 与实际字节数不符(ASGI 报错)."""
+    root = getattr(DET.sampler, "root", "") if DET.enabled else ""
+    path = os.path.join(root, ".hd", f"ch{ch:02d}.jpg")
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return JSONResponse({"error": "暂无关键帧"}, status_code=404)
+    return Response(content=data, media_type="image/jpeg",
+                    headers={"Cache-Control": "no-store"})
+
+
+@app.get("/hd")
+async def hd_page():
+    return FileResponse(os.path.join(STATIC_DIR, "hd.html"))
 
 
 async def _sender(ws: WebSocket, q: asyncio.Queue):

@@ -91,7 +91,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--dataset", type=Path, default=ROOT / "training-output" / "dataset")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--dataset", type=Path, help="显式指定离线数据集")
+    source.add_argument("--version", help="数据集所属的模型版本，默认使用已部署版本")
     parser.add_argument("--split", choices=("val", "test"), default="test")
     parser.add_argument("--imgsz", type=int, default=IMGSZ)
     parser.add_argument("--threads", type=int, default=1, help="ONNX Runtime 的 intra-op 线程数")
@@ -101,10 +103,19 @@ def main():
         parser.error("请使用正整数线程数、非负预热次数和 32 的正整数倍输入尺寸")
     if args.output.suffix.lower() != ".json":
         parser.error("--output 须为 JSON 文件")
+    if args.dataset is None:
+        from versioning import REGISTRY, read, snapshot
+        registry = read(REGISTRY)
+        version = args.version or registry["deployed"]
+        entry = registry["versions"].get(version, {})
+        if "dataset" not in entry:
+            parser.error(f"{version} 没有登记训练数据集")
+        args.dataset = snapshot(version, entry)
     digest, samples = load_split(args.dataset, args.split)
     infer, backend = load_backend(args.model.resolve(), args.imgsz, args.threads)
     timing, groups = replay(infer, args.dataset / "images" / args.split, samples, args.warmup)
     report = dict(model=args.model.name, split=args.split, manifest_sha256=digest, iou=IOU,
+                  dataset_version=json.loads((args.dataset / "summary.json").read_text()).get("version"),
                   imgsz=args.imgsz, timing=timing, metrics=groups, **backend)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")

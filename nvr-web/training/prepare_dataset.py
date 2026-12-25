@@ -62,7 +62,7 @@ def split_channel(records, seed, channel):
                 pool.pop()["split"] = split
 
 
-def read_source(source):
+def read_source(source, *, deduplicate=False):
     images = {p for p in source.rglob("*") if p.suffix.lower() in (".jpg", ".jpeg", ".png")}
     annotations = set(source.rglob("*.json"))
     if not images or {p.with_suffix(".json") for p in images} != annotations:
@@ -88,9 +88,6 @@ def read_source(source):
             continue
         data = image.read_bytes()
         digest = sha256(data).hexdigest()
-        if digest in seen:
-            raise ValueError(f"重复图片 {rel} 和 {seen[digest]}")
-        seen[digest] = rel
         with Image.open(BytesIO(data)) as im:
             im.load()
             width, height = im.size
@@ -106,6 +103,13 @@ def read_source(source):
                 raise ValueError(f"{rel} 存在重复框")
             labels.append(label)
             clips += int(clipped)
+        if digest in seen:
+            other, other_labels = seen[digest]
+            if not deduplicate or other_labels != sorted(labels):
+                raise ValueError(f"重复图片或复核标注冲突 {rel} 和 {other}")
+            excluded.append(dict(source=rel, reason="duplicate", retained=other))
+            continue
+        seen[digest] = rel, sorted(labels)
         records.append(dict(source=rel, channel=channel, split=None, boxes=len(labels),
                             clipped=clips, image_sha256=digest, json_sha256=sha256(raw).hexdigest(),
                             labels="".join(labels)))
@@ -121,28 +125,103 @@ def stats(rows):
     return {"all": counts(rows), **{s: counts([r for r in rows if r["split"] == s]) for s in SPLITS}}
 
 
-def prepare(source, output, seed):
+def assign_splits(records, seed, previous=()):
+    """锁定历代已见图像的用途，只对新增样本按通道分层抽样。"""
+    history = {}
+    for manifest in previous:
+        with manifest.open(newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                key, split = row["image_sha256"], row["split"]
+                if split not in SPLITS or history.setdefault(key, split) != split:
+                    raise ValueError(f"历史划分冲突 {key}")
+    new = defaultdict(list)
+    for r in records:
+        r["split"] = history.get(r["image_sha256"])
+        r["cohort"] = "new" if r["split"] is None else "inherited"
+        if r["split"] is None:
+            new[r["channel"]].append(r)
+    for channel, rows in sorted(new.items()):
+        split_channel(rows, seed, channel)
+    return sum(map(len, new.values()))
+
+
+def assign_input_splits(records, previous, source, excluded, policy):
+    """历史留出集只作回归检查。新增组按采集时段固定，变体不单独入库。"""
+    from versioning import verify
+
+    manifest = verify(ROOT / policy["split_manifest"], policy["split_sha256"])
+    with manifest.open(newline="") as f:
+        slots = {}
+        for row in csv.DictReader(f):
+            digest = row["image_sha256"]
+            if digest in slots or row["split"] not in SPLITS:
+                raise ValueError(f"划分清单重复或无效 {digest}")
+            slots[digest] = row
+    inherited = {}
+    for path in previous:
+        with path.open(newline="") as f:
+            for row in csv.DictReader(f):
+                key, split = row["image_sha256"], row["split"]
+                if split not in SPLITS or inherited.setdefault(key, split) != split or key in slots:
+                    raise ValueError(f"历史划分冲突 {key}")
+    keep = []
+    channels = {s: set() for s in SPLITS}
+    hd = 0
+    for r in records:
+        key = r["image_sha256"]
+        if key in inherited:
+            if inherited[key] != "train":
+                excluded.append(dict(source=r["source"], reason="historical_holdout"))
+                continue
+            r.update(split="train", cohort="inherited")
+        else:
+            if key not in slots:
+                excluded.append(dict(source=r["source"], reason="outside_input_plan"))
+                continue
+            row = slots[key]
+            with Image.open(source / r["source"]) as image:
+                size = image.size
+            if size != (int(row["width"]), int(row["height"])) or row["channel"] != r["channel"]:
+                raise ValueError(f"通道或尺寸不符 {r['source']}")
+            split = row["split"]
+            if split != "train" and size != tuple(policy["stream_size"]):
+                raise ValueError(f"验证和测试只能使用真实子码流 {r['source']}")
+            channels[split].add(r["channel"])
+            hd += int(split == "train" and size == tuple(policy["hd_size"]))
+            r.update(split=split, cohort="new")
+        keep.append(r)
+    expected = {row["channel"] for row in slots.values()}
+    if not hd or not any(r["cohort"] == "inherited" for r in keep) or any(
+            chs != expected for chs in channels.values()):
+        raise ValueError("输入对照需要历史训练图、高清训练图和各目标通道已复核的训练、验证、测试样本")
+    records[:] = keep
+    return sum(r["cohort"] == "new" for r in records)
+
+
+def prepare(source, output, seed, previous=(), *, version=None, compare_data=False, input_comparison=None):
     if output.exists() or output.is_symlink():
         raise FileExistsError(f"保留已有数据，请指定新的 --output 目录 {output}")
     if output.is_relative_to(source):
         raise ValueError("输出目录不能位于原始数据内")
-    records, excluded = read_source(source)
+    records, excluded = read_source(source, deduplicate=bool(input_comparison))
+    if input_comparison:
+        added = assign_input_splits(records, previous, source, excluded, input_comparison)
+    else:
+        added = assign_splits(records, seed, previous)
     groups = defaultdict(list)
     for record in records:
         groups[record["channel"]].append(record)
-    for channel, rows in sorted(groups.items()):
-        split_channel(rows, seed, channel)
     if {r["split"] for r in records} != set(SPLITS):
         raise ValueError("数据不足，无法划分非空的训练、验证和测试集")
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent, prefix=".prepare-") as tmp:
         staging = Path(tmp)
         for split in SPLITS:
-            for part in ("images", "labels"):
+            for part in ("images", "labels", "annotations"):
                 (staging / part / split).mkdir(parents=True)
         manifest = staging / "manifest.csv"
         with manifest.open("w", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=["source", "channel", "split", "boxes", "clipped",
+            writer = csv.DictWriter(f, fieldnames=["source", "channel", "split", "cohort", "boxes", "clipped",
                                                    "image_sha256", "json_sha256", "label_sha256"])
             writer.writeheader()
             for r in records:
@@ -151,20 +230,40 @@ def prepare(source, output, seed):
                 data = image.read_bytes()
                 if sha256(data).hexdigest() != r["image_sha256"]:
                     raise ValueError(f"生成过程中原图被修改 {image}")
+                annotation = image.with_suffix(".json")
+                raw = annotation.read_bytes()
+                if sha256(raw).hexdigest() != r["json_sha256"]:
+                    raise ValueError(f"生成过程中标注被修改 {annotation}")
                 (staging / "images" / split / image.name).write_bytes(data)
+                (staging / "annotations" / split / annotation.name).write_bytes(raw)
                 labels = r.pop("labels").encode()
                 (staging / "labels" / split / (image.stem + ".txt")).write_bytes(labels)
                 r["label_sha256"] = sha256(labels).hexdigest()
                 writer.writerow(r)
-        summary = dict(seed=seed, val_fraction=0.15, test_fraction=0.15, excluded=excluded,
+        summary = dict(version=version, seed=seed, val_fraction=0.15, test_fraction=0.15, excluded=excluded,
+                       new_images=added, inherited_images=len(records)-added,
+                       cohorts={k: stats([r for r in records if r["cohort"] == k])
+                                for k in ("new", "inherited")},
                        clipped_boxes=sum(r["clipped"] for r in records),
                        splits=stats(records), channels={ch: stats(rows) for ch, rows in sorted(groups.items())},
                        manifest_sha256=sha256(manifest.read_bytes()).hexdigest())
+        if input_comparison:
+            summary["input_comparison"] = input_comparison
+            summary["val_fraction"] = summary["splits"]["val"]["images"] / added
+            summary["test_fraction"] = summary["splits"]["test"]["images"] / added
         (staging / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
                                               encoding="utf-8")
         yaml = (f"path: {json.dumps(str(output), ensure_ascii=False)}\n"
                 "train: images/train\nval: images/val\ntest: images/test\nnames:\n  0: person\n")
         (staging / "dataset.yaml").write_text(yaml, encoding="utf-8")
+        if compare_data:
+            new = [r for r in records if r["split"] == "train" and r["cohort"] == "new"]
+            if not new or len(new) == summary["splits"]["train"]["images"]:
+                raise ValueError("数据对照需要同时包含新、旧训练样本")
+            paths = "".join(f"./images/train/{Path(r['source']).name}\n" for r in new)
+            (staging / "train-new.txt").write_text(paths, encoding="utf-8")
+            (staging / "new.yaml").write_text(yaml.replace("train: images/train", "train: train-new.txt"),
+                                              encoding="utf-8")
         staging.rename(output)
     print(output / "dataset.yaml")
     print(json.dumps(summary["splits"], indent=2))
@@ -174,7 +273,7 @@ def prepare(source, output, seed):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=ROOT / "dataset-labeled")
-    parser.add_argument("--output", type=Path, default=ROOT / "training-output" / "dataset")
+    parser.add_argument("--output", type=Path, required=True, help="独立试转换目录，正式版本由 train.py start 生成")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
     prepare(args.source.resolve(), args.output.resolve(), args.seed)

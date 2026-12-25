@@ -72,6 +72,14 @@ class Sampler:
         _sc = os.environ.get("SAMPLE_CHANNELS", "").strip()
         self.only_channels = ({int(c) for c in _sc.split(",") if c.strip()}
                               if _sc else None)
+        # HD 主码流采集: SAMPLE_HD=1 时, 保存瞬间用宿主机 ffmpeg 持续刷新的关键帧
+        # (.hd/chXX.jpg, 主码流分辨率)替换子码流帧; 文件过期/缺失自动回退子码流帧
+        self.hd_channels: set = set()
+        self.hd_stale_sec = float(os.environ.get("SAMPLE_HD_STALE_SEC", "10"))
+        if os.environ.get("SAMPLE_HD", "0") in ("1", "true", "yes"):
+            self.hd_channels = {int(c) for c in
+                                os.environ.get("SAMPLE_HD_CHANNELS", "").split(",")
+                                if c.strip()}
         self._dirs: dict[str, str] = {}
         self._st: dict[int, dict] = {}   # ch -> 各源上次保存时刻/当日计数/缩略图
         self._total = 0
@@ -161,6 +169,19 @@ class Sampler:
         if src is None:
             return
 
+        # HD 主码流帧替换: 归一化坐标不受分辨率影响; 运动区域是像素坐标, 需按
+        # 分辨率倍率缩放后再与高清帧配合使用
+        if ch in self.hd_channels:
+            hd = self._load_hd(ch, now)
+            if hd is not None:
+                h1, w1 = frame.shape[:2]
+                h2, w2 = hd.shape[:2]
+                if motion:
+                    sx, sy = w2 / w1, h2 / h1
+                    motion = [(x1 * sx, y1 * sy, x2 * sx, y2 * sy)
+                              for x1, y1, x2, y2 in motion]
+                frame = hd
+
         # 去重(按源差异化):
         # - neg: 整帧缩略图均值差, 空景几乎不变就不重复采
         # - pos: 只比对轨迹框区域, 用"变化单元占比"度量 —— 小目标在整帧/均值里
@@ -212,6 +233,20 @@ class Sampler:
                   f"motion={self._stat['motion']} neg={self._stat['neg']} "
                   f"(总量{self._total})", flush=True)
             self._stat_t = time.time()
+
+    def _load_hd(self, ch: int, now: float):
+        """读取宿主机 ffmpeg 持续刷新的主码流关键帧(.hd/chXX.jpg).
+
+        文件超过 hd_stale_sec 未更新(流断了)或损坏(写一半被读到)时返回 None,
+        由调用方回退子码流帧.
+        """
+        path = os.path.join(self.root, ".hd", f"ch{ch:02d}.jpg")
+        try:
+            if now - os.path.getmtime(path) > self.hd_stale_sec:
+                return None
+            return cv2.imread(path)
+        except OSError:
+            return None
 
     def _track_thumb(self, frame, tracks):
         """全部轨迹框联合区域(外扩10%)的缩略图 —— pos 去重只看人所在区域,

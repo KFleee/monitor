@@ -66,14 +66,14 @@ python app.py
 | `DETECT_ENABLE` / `DETECT_FPS` | 人体检测开关 / 每通道检测帧率 | 1 / 2 |
 | `DETECT_MODEL` | ONNX 模型路径 | ./models/yolo26n.onnx |
 | `DETECT_CHANNELS_HIGH` / `DETECT_FPS_HIGH` | 高帧率检测通道(突变动作场景) | - / 15 |
-| `TRACK_ADAPTIVE_CHANNELS` | 启用自适应追踪的通道，逗号分隔 | 留空关闭 |
+| `TRACK_ADAPTIVE_CHANNELS` | 自适应追踪通道，`all` 跟随 `CHANNELS`，也可用逗号分隔 | 留空关闭 |
 | `TRACK_CONTINUITY_CHANNELS` | 对指定自适应通道启用固定机位的边界、纹理、局部框和交叠检查 | 留空关闭 |
 | `TRACK_WINDOW_CHANNELS` | 在已开启连续性检查的通道上启用 5 次可信命中和 3 帧候选窗口 | 留空关闭 |
 | `TRACK_NMS_CHANNELS` | 启用人体框和轨迹级自适应 NMS 的通道，逗号分隔，显式留空关闭 | 6 |
 | `TRACK_NMS_FRAMES` | 每路独立保存的过去检测帧数，范围 3 至 30 | 5 |
 | `TRACK_DETAIL_ROI` | 在一个自适应通道复检局部区域，格式为 通道,x1,y1,x2,y2，坐标范围 0 到 1 | 留空关闭 |
 | `DETECT_NATIVE_HOST` / `DETECT_NATIVE_PORT` | Mac 原生检测进程地址,留空=纯容器 CPU | - / 17321 |
-| `POSE_CHANNELS` / `POSE_EVERY` | 姿态叠加通道 / 抽帧间隔 | - / 2 |
+| `POSE_CHANNELS` / `POSE_EVERY` | 姿态通道（`all` 跟随 `CHANNELS`）/ 抽帧间隔 | - / 2 |
 | `HEALTH_CHECK_NVR` / `HEALTH_STALE_SEC` | 健康检查探测 NVR / 流卡死判定秒数 | 1 / 45 |
 
 完整变量与说明见 `nvr-web/.env.example`。
@@ -82,7 +82,11 @@ python app.py
 
 CH06 的坐姿错框复现、多人闪断分析、实时延时测量和下一轮验收条件见 [CH06 实时人体追踪优化方案](nvr-web/CH06_TRACKING_PLAN.md)。
 
-CH02、CH06 的目标采样率取自 `DETECT_FPS_HIGH`。自适应通道由 `TRACK_ADAPTIVE_CHANNELS` 单独指定。浏览器按 H.264 视频帧的实际播放时间选取检测框和姿态，该组的「框同步」默认 0 毫秒。更新后需刷新已经打开的监控页。其他通道使用原有缓冲延迟校准。
+当前部署和 `.env.example` 按 CH02 的方式配置全通道追踪。留空 `DETECT_CHANNELS` 和 `DETECT_CHANNELS_HIGH`，统一用 `DETECT_FPS=2`。设置 `TRACK_ADAPTIVE_CHANNELS=all`、`POSE_CHANNELS=all` 和 `POSE_EVERY=1`，各通道独立维护轨迹，有原生推理连接时每个检测帧都提交同帧姿态。姿态超时仍发布主检测结果。采样范围由 `SAMPLE_CHANNELS` 单独控制。
+
+CH02 未启用下文的固定机位连续性检查、候选窗口、局部复检和轨迹级自适应 NMS。统一配置时保持 `TRACK_CONTINUITY_CHANNELS`、`TRACK_WINDOW_CHANNELS`、`TRACK_DETAIL_ROI` 为空，并显式设置 `TRACK_NMS_CHANNELS=`，避免使用未设置时的 CH06 默认值。
+
+浏览器按 H.264 实际播放时间或 JPEG 已显示帧的采集时间选取检测框和姿态。「框同步」默认 0 毫秒。更新后需刷新已经打开的监控页。
 
 浏览器追帧时同时检查视频和最新检测时间，给检测插值预留约 350 毫秒。短时积压会降低播放速度，目标缓冲在滑杆设置的基础上最多增加 1.25 秒。超过 1.2 秒没有新检测消息时，恢复普通播放策略。若播放进度仍超过检测结果的有效期，页面清除过期框，直到新结果追上。空检测消息同样推进时间轴。
 
@@ -155,7 +159,7 @@ python nvr-web/native_detector.py     # 监听 17321,接收容器转发的帧
 
 ## 俯视人体检测微调
 
-[两阶段训练方案](nvr-web/training/README.md)记录了 X-AnyLabeling 标注转换、逐通道随机划分、Mac MPS 训练、断点恢复与测试损失曲线。第一轮 YOLO26s 已用于 Mac CoreML 检测和容器 ONNX 回退。参见[模型部署](nvr-web/models/README.md)与[待标图片预打标](nvr-web/training/README.md#待标图片预打标)。
+[训练标准](nvr-web/training/README.md)与[模型版本登记表](nvr-web/training/versions.json)记录 YOLO26s 基座及历次微调。当前部署 v2-C（v1 与新增数据合并后全量微调）。v3 的[六组对照](nvr-web/training/README.md#v3-高清原图与子码流模拟对照)保留从 v2-C 起训的四组，并加入从原始 YOLO26s 起训的原图全量微调和两阶段微调。每版在 `training-output/vN/dataset/` 独立归档[图片、原始 JSON、YOLO 标签及划分清单](nvr-web/training/README.md#每版独立数据集)，同版候选共享划分，在验证集上选版。执行 `venv/bin/python nvr-web/training/train.py plan` 可只读查看下一轮配置。另见[模型部署](nvr-web/models/README.md)和[待标图片预打标](nvr-web/training/README.md#待标图片预打标)。
 
 ## 工具脚本
 

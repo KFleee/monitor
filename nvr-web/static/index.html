@@ -220,7 +220,7 @@ function buildGrid(channels) {
     const t = {
       ch, el, name, mode: null,
       canvas: null, ctx: null, bitmap: null, lastTs: 0,
-      everLive: false, frames: 0, drawnTs: null, draws: 0,
+      everLive: false, frames: 0, drawnTs: null, presentedTs: null, draws: 0,
       // jpeg 模式缓冲
       buf: [], drawIdx: 0,
       // h264 MSE 模式
@@ -476,10 +476,13 @@ function playbackLoop() {
       if (f && f.ts !== t.drawnTs) {
         t.drawnTs = f.ts;
         createImageBitmap(f.blob).then(bmp => {
+          if (t.mode !== "jpeg" || f.ts !== t.drawnTs) { bmp.close(); return; }
           if (t.bitmap) t.bitmap.close();
           t.bitmap = bmp;
+          t.presentedTs = f.ts;
           t.draws++;
           drawTile(t);
+          if (t.mediaClock) renderOverlays(t, f.ts - mediaOffsetMs);
         });
       }
     });
@@ -514,7 +517,9 @@ detoffMode.addEventListener("change", () => showDetoff());
 function showDetoff(delta = 0) {
   const synced = [...tiles.values()].filter(t => t.mediaClock);
   detoffMode.hidden = synced.length === 0;
-  detoffMode.options[0].textContent = synced.map(t => "CH" + String(t.ch).padStart(2, "0")).join(", ");
+  detoffMode.options[0].textContent = synced.length > 3
+    ? `视频时间 (${synced.length} 路)`
+    : synced.map(t => "CH" + String(t.ch).padStart(2, "0")).join(", ");
   const media = synced.length && detoffMode.value === "media";
   let value = media ? mediaOffsetMs : detOffsetMs;
   if (delta) {
@@ -677,7 +682,7 @@ function frameIndex(frames, ts) {
 }
 
 function bufferOverlay(t, m) {
-  const media = t.mode === "h264" && Number.isFinite(m.mediaMs);
+  const media = (t.mode === "h264" || t.mode === "jpeg") && Number.isFinite(m.mediaMs);
   if (media && !t.mediaClock) {
     resetOverlays(t);
     t.mediaClock = true;
@@ -779,6 +784,9 @@ setInterval(() => {
     if (!t.mode) return;
     if (!t.mediaClock) {
       renderOverlays(t, now - latencyMs - detOffsetMs);
+    } else if (t.mode === "jpeg") {
+      // JPEG 帧头和检测消息共用采集时间，解码完毕才切换播放头。
+      if (t.presentedTs !== null) renderOverlays(t, t.presentedTs - mediaOffsetMs);
     } else if (now - t.lastRvfc > 250) {
       // 浏览器没有视频帧回调或回调中断时，仍使用实际播放时间。
       const ts = t.video.readyState >= 2 ? Math.round(t.video.currentTime * 1000) : -Infinity;

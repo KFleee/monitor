@@ -5,6 +5,7 @@
 .rtsp-upstream
 *.log
 *.log.*
+nvr-web/hd_capture.err
 *.pem
 *.key
 *.p12
@@ -21,6 +22,10 @@ nvr-web/models/*
 !nvr-web/models/yolo26s_person_r1_640.onnx
 !nvr-web/models/yolo26s_person_r1_640.mlpackage/
 !nvr-web/models/yolo26s_person_r1_640.mlpackage/**
+!nvr-web/models/yolo26s_person_v2_640.pt
+!nvr-web/models/yolo26s_person_v2_640.onnx
+!nvr-web/models/yolo26s_person_v2_640.mlpackage/
+!nvr-web/models/yolo26s_person_v2_640.mlpackage/**
 
 # 采集的训练数据(图像不入库)
 nvr-web/dataset/

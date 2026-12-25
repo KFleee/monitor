@@ -31,7 +31,7 @@ PORT = int(os.environ.get("DET_NATIVE_PORT", "17321"))
 BASE = os.path.dirname(os.path.abspath(__file__))
 DETECT_MODEL = os.environ.get(
     "DETECT_MODEL_COREML",
-    os.path.join(BASE, "models", "yolo26s_person_r1_640.mlpackage"))
+    os.path.join(BASE, "models", "yolo26s_person_v2_640.mlpackage"))
 POSE_MODEL = os.environ.get(
     "POSE_MODEL",
     os.path.join(BASE, "models", "yolo26n-pose_416.onnx"))

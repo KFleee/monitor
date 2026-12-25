@@ -29,7 +29,7 @@ from frame_nms import frame_nms_indices
 INPUT = 640
 CONF = 0.10
 IOU = 0.45
-MODEL = os.environ.get("DETECT_MODEL") or "/app/models/yolo26s_person_r1_640.onnx"
+MODEL = os.environ.get("DETECT_MODEL") or "/app/models/yolo26s_person_v2_640.onnx"
 VERSION = "4.3.5"
 
 

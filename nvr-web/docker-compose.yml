@@ -3,6 +3,7 @@ services:
     image: nvr-web-nvr-web:latest
     build: .
     container_name: nvr-web
+    init: true  # 回收拉流子进程，转发容器停止信号
     mem_reservation: 768m
     labels:
       - "autoheal=true"
@@ -15,6 +16,7 @@ services:
       NVR_PASS: ${NVR_PASS:?请在 nvr-web/.env 中设置 NVR_PASS}
       NVR_SUBTYPE: ${NVR_SUBTYPE:-1}          # 0=主码流(2560x1440 HEVC) 1=子码流(640x480)
       STREAM_MODE: ${STREAM_MODE:-h264}       # h264=MSE直通(推荐) jpeg=逐帧回退模式
+      CHANNELS: ${CHANNELS:-}                     # 空=1..16
       # 通道标签: 通道号:名称, 逗号分隔
       CHANNEL_NAMES: ${CHANNEL_NAMES:-}
       # 推流参数
@@ -33,7 +35,7 @@ services:
       DETECT_CHANNELS: ${DETECT_CHANNELS:-}   # 空=全部通道, 如 "1,5,8"
       DETECT_CHANNELS_HIGH: ${DETECT_CHANNELS_HIGH:-}  # 高帧率通道(突变动作)
       DETECT_FPS_HIGH: ${DETECT_FPS_HIGH:-15}
-      TRACK_ADAPTIVE_CHANNELS: ${TRACK_ADAPTIVE_CHANNELS:-}
+      TRACK_ADAPTIVE_CHANNELS: ${TRACK_ADAPTIVE_CHANNELS:-} # all 跟随 CHANNELS
       TRACK_CONTINUITY_CHANNELS: ${TRACK_CONTINUITY_CHANNELS:-}
       TRACK_WINDOW_CHANNELS: ${TRACK_WINDOW_CHANNELS:-}
       TRACK_NMS_CHANNELS: ${TRACK_NMS_CHANNELS-6}
@@ -45,7 +47,7 @@ services:
       DETECT_ORT_THREADS: ${DETECT_ORT_THREADS:-1}
       DETECT_NATIVE_HOST: ${DETECT_NATIVE_HOST:-}   # 如 host.docker.internal
       DETECT_NATIVE_PORT: ${DETECT_NATIVE_PORT:-17321}
-      POSE_CHANNELS: ${POSE_CHANNELS:-}             # 叠加姿态识别的通道, 如 "2,6"
+      POSE_CHANNELS: ${POSE_CHANNELS:-}             # all 跟随 CHANNELS，或指定如 "2,6"
       POSE_EVERY: ${POSE_EVERY:-2}                  # 每N个检测帧抽1帧做姿态
       # 训练数据采样(sampler.py, 三源: pos/motion/neg)
       SAMPLE_ENABLE: ${SAMPLE_ENABLE:-0}
@@ -58,6 +60,9 @@ services:
       SAMPLE_TIME_WINDOWS: ${SAMPLE_TIME_WINDOWS:-}
       SAMPLE_CHANNELS: ${SAMPLE_CHANNELS:-}
       SAMPLE_MAX_TOTAL: ${SAMPLE_MAX_TOTAL:-30000}
+      SAMPLE_HD: ${SAMPLE_HD:-0}                      # 1=保存时用主码流关键帧替换子码流帧
+      SAMPLE_HD_CHANNELS: ${SAMPLE_HD_CHANNELS:-}     # HD采集通道(需宿主机 run_hd_capture.sh 配合)
+      SAMPLE_HD_STALE_SEC: ${SAMPLE_HD_STALE_SEC:-10} # 关键帧超过N秒未刷新则回退子码流帧
     restart: unless-stopped
     volumes:
       # 训练数据采样输出(宿主机 nvr-web/dataset-capture, 不入镜像/不入库; 标注流转: capture→pending→labeled)

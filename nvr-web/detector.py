@@ -46,6 +46,17 @@ MODEL_PATH = os.environ.get(
     "DETECT_MODEL",
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "yolo26n.onnx"))
 
+_channels = os.getenv("CHANNELS", "").strip()
+CHANNELS = [int(c) for c in _channels.split(",") if c.strip()] if _channels else list(range(1, 17))
+
+
+def _tracking_channels(name):
+    raw = os.getenv(name, "").strip()
+    if raw.lower() == "all":
+        return set(CHANNELS)
+    return {int(c) for c in raw.split(",") if c.strip()}
+
+
 _raw_ch = os.environ.get("DETECT_CHANNELS", "").strip()
 DETECT_CHANNELS = ({int(c) for c in _raw_ch.split(",") if c.strip()}
                    if _raw_ch else None)                    # None = 全部通道
@@ -56,9 +67,7 @@ _raw_hi = os.environ.get("DETECT_CHANNELS_HIGH", "").strip()
 DETECT_CHANNELS_HIGH = ({int(c) for c in _raw_hi.split(",") if c.strip()}
                         if _raw_hi else set())
 DETECT_FPS_HIGH = float(os.environ.get("DETECT_FPS_HIGH", "15"))
-_raw_pose = os.environ.get("POSE_CHANNELS", "").strip()
-POSE_CHANNELS = ({int(c) for c in _raw_pose.split(",") if c.strip()}
-                 if _raw_pose else set())                        # 叠加姿态识别的通道
+POSE_CHANNELS = _tracking_channels("POSE_CHANNELS")
 POSE_EVERY = int(os.environ.get("POSE_EVERY", "2"))              # 每N个检测帧抽1帧做姿态
 POSE_FUSE = os.environ.get("POSE_FUSE", "1") in ("1", "true")    # 姿态融合开关
 FUSE_IOU = 0.40              # 判定"姿态证实"的IoU阈值
@@ -66,8 +75,7 @@ FUSE_SCORE = 0.55            # 普通通道只用可靠的同帧姿态确认或�
 POSE_HISTORY_SIZE = 128      # 15fps 下约 8 秒，覆盖检测与姿态异步返回的时差
 
 
-TRACK_ADAPTIVE_CHANNELS = {int(c) for c in os.getenv("TRACK_ADAPTIVE_CHANNELS", "").split(",")
-                           if c.strip()}
+TRACK_ADAPTIVE_CHANNELS = _tracking_channels("TRACK_ADAPTIVE_CHANNELS")
 TRACK_CONTINUITY_CHANNELS = {int(c) for c in os.getenv("TRACK_CONTINUITY_CHANNELS", "").split(",")
                              if c.strip()}
 TRACK_WINDOW_CHANNELS = {int(c) for c in os.getenv("TRACK_WINDOW_CHANNELS", "").split(",")
