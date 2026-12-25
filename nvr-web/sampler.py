@@ -95,26 +95,30 @@ class Sampler:
               + (f" | 时段限制: {os.environ.get('SAMPLE_TIME_WINDOWS')}"
                  if self._hour_windows else ""), flush=True)
 
+    def accepts(self, ch: int, now: float) -> bool:
+        """在计算帧差前排除暂停、未配置和不在采样时段的通道。"""
+        if not self.enabled or self._paused:
+            return False
+        if self.only_channels is not None and ch not in self.only_channels:
+            return False
+        win = self._hour_windows.get(ch)
+        return win is None or datetime.fromtimestamp(now, _BJ).hour in win
+
     # ---- detector 管线逐帧调用(frame=检测分辨率原图, tracks=归一化xywh轨迹,
     #      motion=帧差运动区域[像素xyxy], 可为空) ----
     def observe(self, ch: int, frame, tracks: list, motion: list):
-        if not self.enabled or self._paused:
-            return
-        if self.only_channels is not None and ch not in self.only_channels:
+        now = time.time()
+        if not self.accepts(ch, now):
             return
         with self.lock:
             try:
-                self._observe(ch, frame, tracks, motion, time.time())
+                self._observe(ch, frame, tracks, motion, now)
             except Exception as e:
                 print(f"[sampler] ch{ch} 保存失败: {e}", flush=True)
 
     def _observe(self, ch, frame, tracks, motion, now):
         # 全部时间语义用北京时间(容器系统时区是UTC, 不改会算错时段/日界/文件名)
         now_bj = datetime.fromtimestamp(now, _BJ) if _BJ else datetime.fromtimestamp(now)
-        # 通道时段限制(如 ch05 仅凌晨 3-4 点): 窗口外整帧跳过
-        win = self._hour_windows.get(ch)
-        if win is not None and now_bj.hour not in win:
-            return
         st = self._st.get(ch)
         if st is None:
             st = self._st[ch] = {"pos": 0.0, "motion": 0.0, "neg": 0.0,

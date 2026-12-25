@@ -24,6 +24,7 @@ import asyncio
 import json
 import os
 import selectors
+import socket
 import struct
 import subprocess
 import sys
@@ -193,8 +194,10 @@ class ChannelWorker(threading.Thread):
 
     # ---------- h264 模式: ffmpeg 转封装 fMP4 (+检测旁路) ----------
     def _ffmpeg_cmd(self, det_fd=None):
+        # 检测旁路避免帧级并行编解码积压。主视频仍是 H.264 码流直通。
+        threads = ["-threads:v", "1"] if self.channel in DET.streams else []
         cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-y",
-               "-rtsp_transport", "tcp", "-i", self.url,
+               "-rtsp_transport", "tcp", *threads, "-i", self.url,
                "-map", "0:v:0", "-c:v", "copy", "-an",
                "-f", "mp4",
                "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
@@ -208,8 +211,8 @@ class ChannelWorker(threading.Thread):
                 fps += ":start_time=0"
             cmd += ["-map", "0:v:0",
                     "-vf", f"{fps},scale={CAPTURE_WIDTH}:-2",
-                    "-c:v", "rawvideo", "-pix_fmt", "bgr24",
-                    "-f", "rawvideo", f"/proc/self/fd/{det_fd}"]
+                    "-c:v", "rawvideo", *threads, "-pix_fmt", "bgr24",
+                    "-f", "rawvideo", f"pipe:{det_fd}"]
         return cmd
 
     def _feed_detector(self, chunk: bytes):
@@ -244,13 +247,20 @@ class ChannelWorker(threading.Thread):
         while not self._halt.is_set():
             det_r = det_w = None
             if DET.accepts(self.channel) or (DET.enabled and self.channel in POSE_CHANNELS):
-                det_r, det_w = os.pipe()
+                # 容器的匿名管道只有 8 KiB，640×480 BGR 每帧需唤醒上百次。
+                # 使用本地字节流减少唤醒。仍按原始帧步长切分，不额外缓存整帧。
+                reader, writer = socket.socketpair()
+                with reader, writer:
+                    writer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 256 * 1024)
+                    det_r, det_w = reader.detach(), writer.detach()
             try:
                 self.proc = subprocess.Popen(
                     self._ffmpeg_cmd(det_w),
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
                     pass_fds=() if det_w is None else (det_w,))
             except FileNotFoundError:
+                if det_r is not None:
+                    os.close(det_r)
                 print(f"[ch{self.channel:02d}] 未找到 ffmpeg({FFMPEG_BIN}), 回退 JPEG 模式",
                       flush=True)
                 return self._run_jpeg()

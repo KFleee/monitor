@@ -7,13 +7,13 @@ Mac 原生检测进程: 双后端真并行
 - 监听 TCP 接收容器转发帧, 按任务类型路由到对应模型
 
 二进制协议(长度前缀):
-  请求: 2B通道 + 8B时间戳ms + 2B宽 + 2B高 + 4B帧字节数 + 1B任务(0检测/1姿态) + BGR帧
+  请求: 2B通道 + 8B时间戳ms + 2B宽 + 2B高 + 4B帧字节数 + 1B任务(0检测/1姿态/2局部复检) + BGR帧
   响应: 2B通道 + 8B时间戳ms + 1B任务 + 2B数量
+        全图与局部检测沿用各自连接上的任务 0 回包，姿态回包为任务 1
         检测载荷: N×5×f32 (x1,y1,x2,y2,score 归一化)
         姿态载荷: N×56×f32 (框4+分数1+关键点17×3, 归一化)
 """
 import os
-import queue
 import socket
 import struct
 import threading
@@ -24,6 +24,8 @@ import cv2
 import coremltools as ct
 import onnxruntime as ort
 from PIL import Image
+
+from native_queue import NativeFrameQueue
 
 PORT = int(os.environ.get("DET_NATIVE_PORT", "17321"))
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -55,8 +57,8 @@ print(f"[native] 检测(CoreML/ANE): {os.path.basename(DETECT_MODEL)} | "
       f"姿态(ONNX/CPU): {os.path.basename(POSE_MODEL) if _pose_sess else '无'} "
       f"(加载{time.time()-_t0:.1f}s)", flush=True)
 
-det_q: queue.Queue = queue.Queue(maxsize=96)
-pose_q: queue.Queue = queue.Queue(maxsize=32)
+det_q = NativeFrameQueue(maxsize=96)
+pose_q = NativeFrameQueue(maxsize=32)
 _reply_lock = threading.Lock()
 _stats = {"det": 0, "pose": 0}
 _stat_t = time.time()
@@ -154,7 +156,8 @@ def _stats_tick(kind):
         now = time.time()
         if now - _stat_t >= 2:
             print(f"[native] 检测 {_stats.get('det',0)/(now-_stat_t):.0f}/s "
-                  f"姿态 {_stats.get('pose',0)/(now-_stat_t):.0f}/s", flush=True)
+                  f"姿态 {_stats.get('pose',0)/(now-_stat_t):.0f}/s "
+                  f"队列跳过累计 检测含复检={det_q.skipped} 姿态={pose_q.skipped}", flush=True)
             _stats["det"] = _stats["pose"] = 0
             globals()["_stat_t"] = now
 
@@ -193,13 +196,11 @@ def handle_conn(conn: socket.socket, addr):
                 if ln != w * h * 3:
                     continue
                 frame = np.frombuffer(raw, np.uint8).reshape(h, w, 3)
-                try:
-                    if task == 1 and _pose_sess is not None:
-                        pose_q.put_nowait((conn, ch, ts, frame))
-                    else:
-                        det_q.put_nowait((conn, ch, ts, frame))
-                except queue.Full:
-                    pass
+                if task == 1:
+                    if _pose_sess is not None:
+                        pose_q.put(conn, ch, ts, frame, auxiliary=True)
+                elif task in (0, 2):
+                    det_q.put(conn, ch, ts, frame, auxiliary=task == 2)
             chunk = conn.recv(1 << 20)
             if not chunk:
                 break
@@ -209,6 +210,8 @@ def handle_conn(conn: socket.socket, addr):
     except Exception as e:
         print(f"[native] 连接崩溃退出: {type(e).__name__}: {e}", flush=True)
     finally:
+        det_q.disconnect(conn)
+        pose_q.disconnect(conn)
         conn.close()
         print(f"[native] 断开: {addr}", flush=True)
 

@@ -15,13 +15,15 @@ import socket
 import struct
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 
 import cv2
 import numpy as np
 
-from adaptive_tracker import AdaptiveTracker, iou as _iou, merge_detail
+from adaptive_tracker import (AdaptiveTracker, iou as _iou, merge_detail,
+                              prediction_conflict, relink_pairs, same_box)
+from track_nms import TrackNMS, stream_indices
 from sampler import Sampler   # 训练数据采样(三源: pos/motion/neg)
 
 # ---------------- 配置(环境变量) ----------------
@@ -59,14 +61,20 @@ POSE_CHANNELS = ({int(c) for c in _raw_pose.split(",") if c.strip()}
                  if _raw_pose else set())                        # 叠加姿态识别的通道
 POSE_EVERY = int(os.environ.get("POSE_EVERY", "2"))              # 每N个检测帧抽1帧做姿态
 POSE_FUSE = os.environ.get("POSE_FUSE", "1") in ("1", "true")    # 姿态融合开关
-FUSE_WINDOW = 600            # 姿态结果可作为交叉验证的时间窗(ms)
 FUSE_IOU = 0.40              # 判定"姿态证实"的IoU阈值
-FUSE_INJECT = 0.55           # 姿态独有目标的注入门槛(其自身分数)
+FUSE_SCORE = 0.55            # 普通通道只用可靠的同帧姿态确认或续轨
 POSE_HISTORY_SIZE = 128      # 15fps 下约 8 秒，覆盖检测与姿态异步返回的时差
 
 
 TRACK_ADAPTIVE_CHANNELS = {int(c) for c in os.getenv("TRACK_ADAPTIVE_CHANNELS", "").split(",")
                            if c.strip()}
+TRACK_CONTINUITY_CHANNELS = {int(c) for c in os.getenv("TRACK_CONTINUITY_CHANNELS", "").split(",")
+                             if c.strip()}
+TRACK_WINDOW_CHANNELS = {int(c) for c in os.getenv("TRACK_WINDOW_CHANNELS", "").split(",")
+                         if c.strip()}
+TRACK_NMS_CHANNELS = {int(c) for c in os.getenv("TRACK_NMS_CHANNELS", "6").split(",")
+                      if c.strip()}
+TRACK_NMS_FRAMES = int(os.getenv("TRACK_NMS_FRAMES", "5"))
 # 可选单通道局部放大复检 ch,x1,y1,x2,y2，坐标为全图比例。
 _detail = os.getenv("TRACK_DETAIL_ROI", "").strip()
 DETAIL_ROIS = {}
@@ -100,14 +108,16 @@ def _near(a, b):
 class IoUTracker:
     """两阶段 IoU 关联 + 匀速滑行的 ByteTrack 简化实现."""
 
-    def __init__(self):
+    def __init__(self, *, adaptive_nms=False, nms_frames=5):
         self.tracks: list[_Track] = []
+        self.nms = TrackNMS(nms_frames) if adaptive_nms else None
         self._next_id = 1
         self.lock = threading.Lock()
         self._display_at = 0.0
         self._display_boxes: dict[int, tuple[float, float, float, float]] = {}
 
-    def _match(self, dets, taken_t, taken_d, iou_min):
+    def _match(self, dets, taken_t, taken_d, iou_min, *, allow_near=True,
+               measured=None, raw=None):
         """贪心关联: dets 为 (N,5) xyxy+score.
         活跃轨迹(misses==0)额外允许中心距容差 —— 6fps 下正常步速的位移
         会使 IoU 低于阈值, 纯 IoU 关联会碎成"幽灵旧轨+新轨"双框."""
@@ -121,7 +131,7 @@ class IoUTracker:
                 v = _iou(t.box, dets[di, :4])
                 # 滑行中的轨迹要求更高 IoU(只允许"原地回归", 不允许远距离吸附)
                 need = iou_min if t.misses == 0 else max(iou_min, 0.4)
-                if v < need and t.misses == 0 and _near(t.box, dets[di, :4]) <= 0.7:
+                if allow_near and v < need and t.misses == 0 and _near(t.box, dets[di, :4]) <= 0.7:
                     v = iou_min          # 中心距在容差内, 视为可匹配
                 if v >= need:
                     pairs.append((v, ti, di))
@@ -132,6 +142,8 @@ class IoUTracker:
             taken_t.add(ti)
             taken_d.add(di)
             t, newbox = self.tracks[ti], dets[di, :4].astype(np.float32)
+            if measured is not None:
+                measured[t.tid] = raw[di]
             delta = newbox - t.box
             delta[np.abs(delta) < 0.003] = 0    # 死区: 检测抖动不累积成速度
             t.vel = 0.3 * t.vel + 0.7 * delta   # 速度快速跟上位移
@@ -140,10 +152,21 @@ class IoUTracker:
             t.hits += 1
             t.misses = 0
 
-    def update(self, dets: np.ndarray):
+    def update(self, dets: np.ndarray, poses=None, *, ts_ms=None, raw_dets=None):
         """dets: (N,5) 归一化 xyxy+score; 返回确认轨迹 [(id, x,y,w,h, score)]."""
         if dets is None or not len(dets):
             dets = np.zeros((0, 5), np.float32)
+        measured = raw_high = raw_low = None
+        if self.nms:
+            if not self.nms.begin(ts_ms):
+                return None
+            # _fuse_pose 仅调整分数，不改变主检行号。NMS 及其历史始终读原始分数。
+            raw = dets if raw_dets is None else raw_dets
+            selected = stream_indices(raw, self.nms)
+            raw, dets = raw[selected], dets[selected]
+            raw_high = raw[dets[:, 4] >= DETECT_HIGH]
+            raw_low = raw[(dets[:, 4] < DETECT_HIGH) & (dets[:, 4] >= .10)]
+            measured = {}
         # 1) 匀速外推: 仅刚丢失的轨迹外推且速度逐帧衰减, 防止幽灵盒
         #    带着残速滑行到新出现的人身上造成 ID 错误继承
         for t in self.tracks:
@@ -155,8 +178,26 @@ class IoUTracker:
         # 注意: 高/低两个阶段的检测索引空间必须分开, 否则低分匹配会
         # 错误阻断同索引高分检测的新轨迹创建(多人只标一个的根因)
         taken_t, taken_high, taken_low = set(), set(), set()
-        self._match(high, taken_t, taken_high, 0.30)   # 阶段1: 高置信度
-        self._match(low, taken_t, taken_low, 0.20)     # 阶段2: 低置信度仅关联
+        self._match(high, taken_t, taken_high, 0.30, measured=measured, raw=raw_high)
+        self._match(low, taken_t, taken_low, 0.20, measured=measured, raw=raw_low)
+        # 普通通道约 6 fps。只放宽最近一帧漏检的关联，不让远处新人继承旧 ID。
+        recent = {i: t.box for i, t in enumerate(self.tracks)
+                  if i not in taken_t and t.misses <= 1}
+        unmatched = {i: row[:4] for i, row in enumerate(high) if i not in taken_high}
+        for ti, di in relink_pairs(recent, unmatched):
+            t = self.tracks[ti]
+            t.box = high[di, :4].astype(np.float32)
+            t.vel.fill(0)
+            t.score = float(high[di, 4])
+            t.hits += 1
+            t.misses = 0
+            taken_t.add(ti)
+            taken_high.add(di)
+            if self.nms:
+                measured[t.tid] = raw_high[di]
+        if poses is not None:
+            # 同帧姿态只参与最后一轮续轨，永远不进入高分建轨列表。
+            self._match(poses, taken_t, set(), FUSE_IOU, allow_near=False)
         # 2) 轨迹老化/滑行
         alive = []
         for ti, t in enumerate(self.tracks):
@@ -171,27 +212,32 @@ class IoUTracker:
             if di not in taken_high:
                 alive.append(_Track(self._next_id, high[di, :4].astype(np.float32),
                                     float(high[di, 4])))
+                if self.nms:
+                    measured[self._next_id] = raw_high[di]
                 self._next_id += 1
         self.tracks = alive
-        # 同人多轨去重(仅隐藏输出, 不删除轨迹):
-        # 姿态注入轨与检测轨对同一人的框有偏移, IoU 可能落在 0.4~0.55 盲区,
-        # 补充中心距判据 —— 真重复(同时刻同人)中心距<0.25身位, 贴站真人≈0.4+
-        mature = sorted([t for t in alive
-                         if t.hits >= MIN_HITS and t.misses < 2],
-                        key=lambda t: -t.hits)
-        hidden, kept_geo = set(), []
-        for t in mature:
-            if any(_iou(t.box, kb) > 0.55 or _near(t.box, kb) < 0.25
-                   for kb in kept_geo):
-                hidden.add(id(t))
-            else:
-                kept_geo.append(t.box)
-        # 丢失≥2帧的滑行轨迹不输出(消灭幽灵框), 但内部保留等待重关联
+        # 实测优先。只对没有当前观测的旧框放宽隐藏条件，保留近距离并排的两人。
+        def duplicate(t, u):
+            if t.misses and not u.misses:
+                return prediction_conflict(t.box, u.box)
+            conflict = same_box(t.box, u.box)
+            if self.nms and t.tid in measured and u.tid in measured:
+                return self.nms.duplicate(measured[t.tid], measured[u.tid],
+                                          ids=(t.tid, u.tid), geometric=conflict)
+            return conflict
+
+        kept = []
+        for t in sorted(alive, key=lambda t: (t.misses, -t.hits, t.tid if self.nms else -t.score)):
+            if t.hits < MIN_HITS or t.misses >= 2:
+                continue
+            if any(duplicate(t, u) for u in kept):
+                continue
+            kept.append(t)
+        if self.nms:
+            self.nms.record(measured)
         return [(t.tid, float(t.box[0]), float(t.box[1]),
                  float(t.box[2] - t.box[0]), float(t.box[3] - t.box[1]), t.score)
-                for t in self.tracks
-                if t.hits >= MIN_HITS and t.misses < 2
-                and id(t) not in hidden]
+                for t in kept]
 
     def display_boxes(self, ts_ms: float, tracks):
         """平滑绘制坐标，保持关联和采样使用的轨迹坐标。"""
@@ -232,7 +278,8 @@ class NativeLink:
     def __init__(self, host: str, port: int):
         self.host, self.port = host, port
         self.sock: socket.socket | None = None
-        self.q: queue.Queue = queue.Queue(maxsize=48)
+        self._outbox = OrderedDict()
+        self._cv = threading.Condition()
         self.on_dets = None            # callback(ch, ts_ms, dets ndarray)
         self.on_pose = None            # callback(ch, ts_ms, persons ndarray n×56)
         threading.Thread(target=self._writer, daemon=True,
@@ -250,11 +297,17 @@ class NativeLink:
             h = max(1, round(h * DETECT_INPUT / longest_side))
             w = max(1, round(w * DETECT_INPUT / longest_side))
             data = cv2.resize(frame, (w, h), interpolation=cv2.INTER_AREA).data
-        try:
-            self.q.put_nowait((ch, int(ts_ms), w, h, data, task))
-            return True
-        except queue.Full:
-            return False
+        with self._cv:
+            if self.sock is None:
+                return False
+            # 同一通道的主检和姿态不可互相覆盖。替换未发送帧时保留原排位。
+            key = (ch, task)
+            pending = self._outbox.get(key)
+            if pending is None or ts_ms > pending[0]:
+                deadline = time.monotonic() + (.055 if task else .25)
+                self._outbox[key] = (int(ts_ms), w, h, data, deadline)
+                self._cv.notify()
+        return True
 
     # ---- 内部 ----
     def _connect(self) -> bool:
@@ -278,13 +331,17 @@ class NativeLink:
     def _drop(self, s=None):
         # 只清理"自己对应"的socket: 旧reader的EOF回调不得误杀已重连的新连接.
         # 必须关闭socket: 半写状态的流会让对端解析器永久错位
-        if s is None or self.sock is s:
+        with self._cv:
+            if s is not None and self.sock is not s:
+                return
             self.sock = None
-            if s is not None:
-                try:
-                    s.close()
-                except OSError:
-                    pass
+            self._outbox.clear()
+            self._cv.notify()
+        if s is not None:
+            try:
+                s.close()
+            except OSError:
+                pass
 
     def _writer(self):
         while True:
@@ -295,14 +352,15 @@ class NativeLink:
                     if self.sock is None:
                         time.sleep(3)
                         continue
-                try:
-                    item = self.q.get(timeout=3)
-                except queue.Empty:
-                    continue          # 空转一圈再检查连接状态
-                ch, ts, w, h, data, task = item
-                sock = self.sock      # 本地快照: 等待期间 reader 可能已置空
-                if sock is None:
-                    continue          # 该帧丢弃, 循环顶部重连
+                with self._cv:
+                    if not self._outbox:
+                        self._cv.wait(3)
+                    sock = self.sock
+                    if sock is None or not self._outbox:
+                        continue
+                    (ch, task), (ts, w, h, data, deadline) = self._outbox.popitem(last=False)
+                if time.monotonic() > deadline:
+                    continue
                 # 关键: len(memoryview)返回第一维长度(如312), 必须用 nbytes!
                 nbytes = data.nbytes if hasattr(data, "nbytes") else len(data)
                 sock.sendall(struct.pack("!HQHHIB", ch, ts, w, h, nbytes, task))
@@ -351,6 +409,7 @@ class _Frame:
     wait_pose: bool
     roi: tuple | None
     sample: tuple | None
+    gray: np.ndarray | None = None
     dets: np.ndarray | None = None
     poses: np.ndarray | None = None
     detail: np.ndarray | None = None
@@ -369,17 +428,20 @@ class TrackingStream:
     def reset(self):
         with self.cv:
             self.pending.clear()
-            self.tracker = AdaptiveTracker(DETECT_HIGH)
+            self.tracker = AdaptiveTracker(
+                DETECT_HIGH, continuity=self.channel in TRACK_CONTINUITY_CHANNELS,
+                window=self.channel in TRACK_WINDOW_CHANNELS,
+                adaptive_nms=self.channel in TRACK_NMS_CHANNELS, nms_frames=TRACK_NMS_FRAMES)
             self.cv.notify()
 
-    def register(self, ts, media_ms, wait_pose, roi, sample=None):
+    def register(self, ts, media_ms, wait_pose, roi, sample=None, gray=None):
         with self.cv:
             # 覆盖 CPU 回退队列和正在推理的帧，拥塞时不保留过期的采样图。
             if len(self.pending) >= 96:
                 self.pending.pop(next(iter(self.pending)))
             if len(self.pending) >= 8:
                 self.pending[list(self.pending)[-8]].sample = None
-            self.pending[ts] = _Frame(media_ms, wait_pose, roi, sample)
+            self.pending[ts] = _Frame(media_ms, wait_pose, roi, sample, gray)
 
     def discard(self, ts):
         with self.cv:
@@ -410,8 +472,9 @@ class TrackingStream:
                 continue
             frame = self.pending[ts]
             remaining = frame.deadline - time.monotonic()
-            if remaining > 0 and ((frame.wait_pose and frame.poses is None)
-                                  or (frame.roi is not None and frame.detail is None)):
+            if (remaining > 0 and ((frame.wait_pose and frame.poses is None)
+                                   or (frame.roi is not None and frame.detail is None))
+                    and not any(k != ts and f.dets is not None for k, f in self.pending.items())):
                 self.cv.wait(remaining)
                 continue
             return ts, self.pending.pop(ts)
@@ -422,13 +485,20 @@ class TrackingStream:
                 with self.cv:
                     ts, frame = self._ready()
                     tracker = self.tracker
-                dets = merge_detail(frame.dets, frame.detail, frame.roi)
+                poses = frame.poses if POSE_FUSE else None
+                dets = merge_detail(frame.dets, frame.detail, frame.roi, poses, tracker.tracks)
                 clock = ts if frame.media_ms is None else frame.media_ms
-                tracks = tracker.update(dets, clock, frame.poses if POSE_FUSE else None)
+                tracks = tracker.update(dets, clock, poses, frame.gray)
                 with self.cv:
                     if tracks is not None and tracker is self.tracker:
+                        # 用灰度块维持的显示框不能写回训练采样的 TXT。
+                        sample_tracks = None
+                        if frame.sample is not None:
+                            seen = {t.tid for t in tracker.tracks if t.last_hit == clock/1000
+                                    and not (tracker.continuity and t.partial)}
+                            sample_tracks = [box for box in tracks if box[0] in seen]
                         self.publish(self.channel, ts, tracks, media_ms=frame.media_ms,
-                                     poses=frame.poses, sample=frame.sample)
+                                     poses=frame.poses, sample=frame.sample, sample_tracks=sample_tracks)
             except Exception as e:
                 print(f"[detector] ch{self.channel} 追踪异常: {e}", flush=True)
 
@@ -495,11 +565,16 @@ class Detector:
         # JPEG 入口可能给出浮点毫秒，登记键须和原生协议 uint64 一致。
         ts_ms = int(time.time() * 1000 if ts_ms is None else ts_ms)
         # 运动区域每帧统一算一次: CPU 路径供零检出复检, 采样器供漏检候选判定.
-        # 纯原生链路(容器不跑推理)且未开采样时跳过, 省下容器 CPU
+        # 原生链路只为当前参与采样的通道做帧差，避免影响高帧率通道取帧。
+        sampling = self.sampler.accepts(channel, ts_ms / 1000)
         motion = (self._motion_rois(channel, frame)
-                  if (self.sampler.enabled or self.native is None) else None)
-        self._last[channel] = (ts_ms, frame, motion)
+                  if (sampling or self.native is None) else None)
         stream = self.streams.get(channel)
+        if not stream:
+            if sampling:
+                self._last[channel] = (ts_ms, frame, motion)
+            else:
+                self._last.pop(channel, None)
         roi = DETAIL_ROIS.get(channel) if detail_due and self.detail and self.detail.sock else None
         if stream:
             connected = self.native is not None and self.native.sock is not None
@@ -509,15 +584,18 @@ class Detector:
                 h, w = frame.shape[:2]
                 x, y, r, b = np.rint(np.array(roi) * (w, h, w, h)).astype(int)
                 roi = (x/w, y/h, r/w, b/h) if r-x >= 32 and b-y >= 32 else None
-            sample = (ts_ms, frame, motion) if self.sampler.enabled else None
-            stream.register(ts_ms, media_ms, pose_due and connected, roi, sample)
+            sample = (ts_ms, frame, motion) if sampling else None
+            # 灰度缩略图跟随本帧，不能拿异步返回时的最新画面判断目标是否还在。
+            thumb = cv2.resize(frame, (192, 144), interpolation=cv2.INTER_AREA)
+            gray = cv2.cvtColor(thumb, cv2.COLOR_BGR2GRAY)
+            stream.register(ts_ms, media_ms, pose_due and connected, roi, sample, gray)
         # 优先原生加速(CoreML/ANE); 不可用则容器内 CPU 推理
         if self.native is not None:
             h, w = frame.shape[:2]
             if self.native.send(channel, ts_ms, w, h, frame.data):
                 if roi:
                     crop = np.ascontiguousarray(frame[y:b, x:r])
-                    self.detail.send(channel, ts_ms, r-x, b-y, crop.data)
+                    self.detail.send(channel, ts_ms, r-x, b-y, crop.data, task=2)
                 return
         try:
             self.q.put_nowait((channel, frame, ts_ms, motion))
@@ -525,7 +603,7 @@ class Detector:
             if stream:
                 stream.discard(ts_ms)
 
-    def _run_model(self, img) -> np.ndarray:
+    def _run_model(self, img, *, nms_iou=DETECT_IOU) -> np.ndarray:
         """对图像推理, 返回该图像像素坐标 xyxy+score (N,5), person+NMS 后."""
         h0, w0 = img.shape[:2]
         r = DETECT_INPUT / max(h0, w0)
@@ -563,7 +641,10 @@ class Detector:
                   + (xyxy[rest, 2] - xyxy[rest, 0]) * (xyxy[rest, 3] - xyxy[rest, 1])
                   - inter)
             iou = inter / np.maximum(ua, 1e-9)
-            order = rest[iou < DETECT_IOU]
+            # 只为可以立即建轨的强观测放宽预筛。低分密集预测仍走原门限。
+            cutoff = (np.where(scores[rest] >= max(DETECT_HIGH, .55), nms_iou, DETECT_IOU)
+                      if nms_iou != DETECT_IOU else DETECT_IOU)
+            order = rest[iou < cutoff]
         xyxy, scores = xyxy[keep_idx], scores[keep_idx]
         out = np.zeros((len(scores), 5), np.float32)
         out[:, 0] = np.clip((xyxy[:, 0] - pad_x) / r, 0, w0)
@@ -614,7 +695,9 @@ class Detector:
         motion: submit 时统一算好的运动区域(像素 xyxy); None 时现场补算
         (原生链路中断回退 CPU 的首帧会走到这里)."""
         h0, w0 = frame.shape[:2]
-        dets = [self._run_model(frame)]
+        # 开启自适应 NMS 时只预先剔除几乎重合的框，让靠近者有机会匹配各自的旧轨。
+        nms_iou = .85 if ch in TRACK_NMS_CHANNELS else DETECT_IOU
+        dets = [self._run_model(frame, nms_iou=nms_iou)]
         if not len(dets[0]):
             if motion is None:
                 motion = self._motion_rois(ch, frame)
@@ -625,7 +708,7 @@ class Detector:
                 crop = frame[my1:my2, mx1:mx2]
                 if crop.shape[0] < 40 or crop.shape[1] < 40:
                     continue
-                cd = self._run_model(crop)
+                cd = self._run_model(crop, nms_iou=nms_iou)
                 if len(cd):
                     cd[:, 0] += mx1
                     cd[:, 1] += my1
@@ -641,6 +724,8 @@ class Detector:
         all_d[:, 1] /= h0
         all_d[:, 2] /= w0
         all_d[:, 3] /= h0
+        if ch in TRACK_NMS_CHANNELS:
+            return all_d[(all_d[:, 2] > all_d[:, 0]) & (all_d[:, 3] > all_d[:, 1])]
         order = all_d[:, 4].argsort()[::-1]
         kept = []
         for i in order:
@@ -682,72 +767,44 @@ class Detector:
         if self.hub is not None:
             self.hub.broadcast(channel, _frame_hdr(channel, payload))
 
-    def _fuse_pose(self, channel: int, ts_ms: float, dets: np.ndarray) -> np.ndarray:
-        """姿态融合(增强式, 不做删除):
-        1) 用同帧或较早的姿态结果验证检测框，只调整置信度。
-        2) 仅用同帧姿态结果补充漏检人员的位置。"""
+    def _fuse_pose(self, channel: int, ts_ms: float, dets: np.ndarray):
+        """普通通道只取同帧的可靠姿态。返回主检测和仅供旧轨匹配的姿态。"""
         if not POSE_FUSE or channel not in POSE_CHANNELS:
-            return dets
+            return dets, None
         hist = self._pose_hist.get(channel)
         if not hist:
-            return dets
-        # 两路异步返回；即使姿态结果先到达，也可能来自较新的画面。
-        pose_ts, ref = max(
-            ((pts, persons) for pts, persons in hist.copy() if 0 <= ts_ms - pts <= FUSE_WINDOW),
-            key=lambda entry: entry[0],
-            default=(None, None),
-        )
+            return dets, None
+        ref = next((p for ts, p in reversed(hist.copy()) if ts == ts_ms), None)
         if ref is None or not len(ref):
-            return dets
-        pose_boxes = ref[:, :4]
-        # 1) 证实提分
-        dets = dets.copy() if len(dets) else dets
-        for i in range(len(dets)):
-            s = dets[i, 4]
-            if 0.10 <= s < 0.45:
-                iou = max(_iou(dets[i, :4], pb) for pb in pose_boxes)
-                if iou >= FUSE_IOU:
-                    dets[i, 4] = min(0.50, s + 0.25)
-        if pose_ts != ts_ms:
-            return dets
-        # 2) 姿态独有目标注入(需同时对照当帧检测 AND 已有轨迹,
-        #    否则会给滑行中的既有轨迹注入平行新轨 → 重叠框)
-        trk = self.trackers.get(channel)
-        track_boxes = []
-        if trk is not None:
-            with trk.lock:
-                track_boxes = [t.box for t in trk.tracks]
-        injections = []
-        for j, pb in enumerate(pose_boxes):
-            if ref[j, 4] < FUSE_INJECT:
+            return dets, None
+        dets = dets.copy()
+        support = []
+        for p in ref:
+            if p[4] < FUSE_SCORE or np.count_nonzero(p[7::3] > .30) < 6:
                 continue
-            if len(dets) and max(_iou(pb, dets[i, :4])
-                                 for i in range(len(dets))) >= 0.2:
-                continue                      # 检测已覆盖
-            if track_boxes and max(_iou(pb, tb)
-                                   for tb in track_boxes) >= 0.25:
-                continue                      # 已有轨迹覆盖(含滑行)
-            injections.append((pb, 0.5))
-        if injections:
-            rows = np.zeros((len(dets) + len(injections), 5), np.float32)
-            rows[:len(dets)] = dets
-            for k, (pb, sc) in enumerate(injections):
-                rows[len(dets) + k, :4] = pb
-                rows[len(dets) + k, 4] = sc
-            dets = rows
-        return dets
+            closest = max(dets, key=lambda row: _iou(row, p), default=None)
+            if closest is not None and _iou(closest, p) >= FUSE_IOU:
+                if .10 <= closest[4] < .45:
+                    closest[4] = min(.50, closest[4] + .25)
+            elif not any(prediction_conflict(row, p) for row in dets):
+                support.append(p[:5])
+        return dets, np.asarray(support) if support else None
 
     def process_dets(self, channel: int, ts_ms: float, dets: np.ndarray):
         """推理结果汇合点: 原生推理与容器CPU推理殊途同归 → 姿态融合 → 追踪 → 广播."""
         if channel in self.streams:
             self.streams[channel].receive(ts_ms, "dets", dets)
             return
-        dets = self._fuse_pose(channel, ts_ms, dets)
+        raw = dets
+        dets, poses = self._fuse_pose(channel, ts_ms, dets)
         trk = self.trackers.get(channel)
         if trk is None:
-            trk = self.trackers[channel] = IoUTracker()
+            trk = self.trackers[channel] = IoUTracker(
+                adaptive_nms=channel in TRACK_NMS_CHANNELS, nms_frames=TRACK_NMS_FRAMES)
         with trk.lock:
-            tracks = trk.update(dets)
+            tracks = trk.update(dets, poses, ts_ms=ts_ms, raw_dets=raw)
+            if tracks is None:
+                return
             boxes = trk.display_boxes(ts_ms, tracks)
         self._publish(channel, ts_ms, boxes, sample=self._last.get(channel), sample_tracks=tracks)
 

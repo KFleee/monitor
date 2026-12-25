@@ -1,18 +1,21 @@
 """数据集预打标: 为 dataset-pending 生成 X-AnyLabeling 预标注 json.
 
 默认模式
-- pos:   采样器已带 YOLO txt 预标注 → 直接转 json(不重新推理, 保留采集时轨迹框)
+- pos:   采样器已带 YOLO txt 预标注 → 单帧去重后转 json，不重新推理
 - motion: 漏检候选, 大多无 txt → 用检测模型补跑推理
-         (letterbox/640, conf=0.10, NMS IoU=0.45), 有检出写 json, 无检出留空待人工
+         (letterbox/640, conf=0.10, ONNX 预筛后做单帧去重), 有检出写 json, 无检出留空待人工
 - neg:   空景免标, 跳过
 已有 .json 的图片(人工标注过)一律跳过, 不覆盖.
 
 用法: python prelabel.py <pending根目录>
-     (容器内挂载: -v <宿主机dataset-pending>:/work → python /prelabel.py /work)
+     容器内需同时提供同目录下的 frame_nms.py。
 Mac 全量重新推理: python prelabel.py <pending根目录> --refresh-coreml <新备份目录>
-     对 pos、motion、neg 全部推理，仅刷新可确认的旧机器模板并补齐缺失 JSON。
+     对 pos、motion、neg 全部推理，逐图去重。可重复传 --previous <旧归档>，
+     仅刷新与这些归档预测逐字节一致的未复核文件，并补齐缺失 JSON。
 """
+import csv
 import glob
+import hashlib
 import json
 import os
 import sys
@@ -21,6 +24,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 import onnxruntime as ort
+from frame_nms import frame_nms_indices
 
 INPUT = 640
 CONF = 0.10
@@ -56,7 +60,7 @@ def infer_persons(sess, frame):
     xyxy = np.stack([cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2], 1)
     order = scores.argsort()[::-1]
     keep_idx = []
-    while order.size:                              # NMS, 同 native_detector
+    while order.size:
         i = order[0]
         keep_idx.append(i)
         if order.size == 1:
@@ -70,13 +74,13 @@ def infer_persons(sess, frame):
         ua = ((xyxy[i, 2] - xyxy[i, 0]) * (xyxy[i, 3] - xyxy[i, 1])
               + (xyxy[rest, 2] - xyxy[rest, 0]) * (xyxy[rest, 3] - xyxy[rest, 1])
               - inter)
-        order = rest[inter / np.maximum(ua, 1e-9) < IOU]
+        # 与启用自适应去重的 ONNX 视频通道一致，保留靠近的两个强候选。
+        cutoff = np.where(scores[rest] >= .55, .85, IOU)
+        order = rest[inter / np.maximum(ua, 1e-9) < cutoff]
     out = []
-    for i in keep_idx[:20]:
-        x1 = (xyxy[i, 0] - px) / r
-        y1 = (xyxy[i, 1] - py) / r
-        x2 = (xyxy[i, 2] - px) / r
-        y2 = (xyxy[i, 3] - py) / r
+    for i in keep_idx:
+        x1, y1, x2, y2 = np.clip((xyxy[i] - (px, py, px, py)) / r,
+                                 0, (w0, h0, w0, h0))
         if x2 - x1 < 2 or y2 - y1 < 2:             # 去退化小框
             continue
         out.append((x1, y1, x2, y2, float(scores[i])))
@@ -146,13 +150,35 @@ def machine_template(path, raw, width, height):
     return False
 
 
-def refresh_coreml(root: Path, archive: Path):
+def image_predictions(rows, width, height):
+    """与视频首阶段共用原始分数和归一化坐标，每张图片独立计算。"""
+    boxes = np.asarray(rows, dtype=np.float32).reshape(-1, 5)
+    if not np.isfinite(boxes).all():
+        raise ValueError("检测结果含无效坐标或分数")
+    kept = boxes[frame_nms_indices(boxes)]
+    return [(x1*width, y1*height, x2*width, y2*height, score)
+            for x1, y1, x2, y2, score in kept
+            if (x2-x1)*width >= 2 and (y2-y1)*height >= 2]
+
+
+def previous_predictions(archives):
+    """同图可能在不同目录有不同复核状态，必须同时核对相对路径及两份文件摘要。"""
+    known = set()
+    for folder in archives:
+        with (folder / "manifest.csv").open(newline="") as f:
+            for record in csv.DictReader(f):
+                known.add((record["image"], record["image_sha256"], record["prediction_sha256"]))
+    return known
+
+
+def refresh_coreml(root: Path, archive: Path, previous=()):
     """先在独立目录备份和生成预测，成功后原子替换，跳过并发更改。"""
-    import csv
-    import hashlib
     from collections import Counter
     from tempfile import NamedTemporaryFile
 
+    known = previous_predictions(previous)
+    if previous and not known:
+        raise ValueError("旧归档未提供预测记录")
     os.environ.update(DETECT_INPUT=str(INPUT), DETECT_CONF=str(CONF), POSE_MODEL="")
     import native_detector as native
 
@@ -163,7 +189,7 @@ def refresh_coreml(root: Path, archive: Path):
     for tree in ("original", "predictions"):
         for sub in ("pos", "motion", "neg"):
             (archive / tree / sub).mkdir(parents=True)
-    rows = []
+    rows, raw_predictions = [], {}
     for image in images:
         rel = image.relative_to(root)
         name = rel.with_suffix(".json")
@@ -176,21 +202,32 @@ def refresh_coreml(root: Path, archive: Path):
         if frame is None:
             raise ValueError(f"无法读取 {rel}")
         h, w = frame.shape[:2]
-        action = "new" if old is None else ("refresh" if machine_template(image, old, w, h) else "protect")
-        boxes = native.infer_det(frame)
-        if not np.isfinite(boxes).all():
-            raise ValueError(f"检测框异常 {rel}")
-        pixels = [(x1*w, y1*h, x2*w, y2*h, s) for x1, y1, x2, y2, s in boxes
-                  if (x2-x1)*w >= 2 and (y2-y1)*h >= 2]
+        digest = hashlib.sha256(raw).hexdigest()
+        prior_digest = hashlib.sha256(old).hexdigest() if old is not None else ""
+        if old is None:
+            action = "new"
+        elif previous:
+            authorized = ((str(rel), digest, prior_digest) in known
+                          and json.loads(old).get("checked") is False)
+            action = "refresh" if authorized else "protect"
+        else:
+            action = "refresh" if machine_template(image, old, w, h) else "protect"
+        boxes = np.asarray(native.infer_det(frame), dtype=np.float32).reshape(-1, 5)
+        raw_predictions[str(rel)] = boxes.tolist()
+        pixels = image_predictions(boxes, w, h)
         pred = annotation(image, pixels, w, h, scores=True)
         result = json.dumps(pred, ensure_ascii=False, indent=2, allow_nan=False).encode()
         (archive / "predictions" / name).write_bytes(result)
-        rows.append(dict(image=str(rel), action=action, boxes=len(pred["shapes"]),
+        if action == "refresh" and result == old:
+            action = "unchanged"
+        rows.append(dict(image=str(rel), action=action, raw_boxes=len(boxes),
+                         boxes=len(pred["shapes"]), original_sha256=prior_digest,
                          max_score=max((s["score"] for s in pred["shapes"]), default=0),
-                         image_sha256=hashlib.sha256(raw).hexdigest(),
+                         image_sha256=digest,
                          prediction_sha256=hashlib.sha256(result).hexdigest()))
     if not any(r["boxes"] for r in rows):
         raise RuntimeError("所有图片均未检出人，保留原文件，请先核对模型")
+    (archive / "raw.json").write_text(json.dumps(raw_predictions, allow_nan=False))
     with (archive / "manifest.csv").open("w", newline="") as file:
         writer = csv.DictWriter(file, fieldnames=list(rows[0]))
         writer.writeheader()
@@ -199,7 +236,7 @@ def refresh_coreml(root: Path, archive: Path):
             name = rel.with_suffix(".json")
             target = root / name
             source = archive / "original" / name
-            if row["action"] != "protect":
+            if row["action"] in {"refresh", "new"}:
                 with NamedTemporaryFile(dir=target.parent, delete=False) as tmp:
                     tmp.write((archive / "predictions" / name).read_bytes())
                     tmp_path = Path(tmp.name)
@@ -219,6 +256,7 @@ def refresh_coreml(root: Path, archive: Path):
                     tmp_path.unlink(missing_ok=True)
             writer.writerow(row)
     summary = dict(model=Path(native.DETECT_MODEL).name, conf=CONF, images=len(rows),
+                   nms="frame", raw_boxes=sum(r["raw_boxes"] for r in rows),
                    actions=dict(Counter(r["action"] for r in rows)),
                    predictions=sum(r["boxes"] for r in rows),
                    written_boxes=sum(r["boxes"] for r in rows if r["action"] in {"refresh", "new"}))
@@ -231,10 +269,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root")
     parser.add_argument("--refresh-coreml", type=Path, metavar="ARCHIVE")
+    parser.add_argument("--previous", type=Path, action="append", default=[],
+                        help="以旧归档清单校验机器标注，可重复指定。未匹配的原标注全部保护")
     args = parser.parse_args()
+    if args.previous and not args.refresh_coreml:
+        parser.error("--previous 需配合 --refresh-coreml 使用")
     root = args.root
     if args.refresh_coreml:
-        return refresh_coreml(Path(root).resolve(), args.refresh_coreml.resolve())
+        return refresh_coreml(Path(root).resolve(), args.refresh_coreml.resolve(), args.previous)
     sess = ort.InferenceSession(MODEL, providers=["CPUExecutionProvider"])
     stat = {}
     for sub in ("pos", "motion"):
@@ -261,7 +303,8 @@ def main():
                     if sub == "pos":
                         write_json(img_path, [], W, H)  # pos 仍写空 json 标记已处理
                     continue
-            write_json(img_path, boxes, W, H)
+            normalized = np.asarray(boxes, dtype=np.float32) / (W, H, W, H, 1)
+            write_json(img_path, image_predictions(normalized, W, H), W, H)
         stat[sub] = (n_txt, n_inf, n_none, n_skip)
     for sub, (n_txt, n_inf, n_none, n_skip) in stat.items():
         print(f"[prelabel] {sub}: txt转换={n_txt} 推理补框={n_inf} "
