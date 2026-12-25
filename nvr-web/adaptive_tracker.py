@@ -21,6 +21,15 @@ EXIT_COAST = .15    # 贴边并向外移动
 HISTORY_AGE = .80   # 不跨长时间断流使用历史框
 HISTORY_SIZE = 5
 SHORT_WINDOW = 3
+GATE_SOFT = 5.     # 马氏距离软门限，超出的观测限幅后仍参与更新
+GATE_HARD = 6.5    # 马氏距离硬门限，弱观测强偏离按漏检滑行，画面显示预测框
+GATED_SNAP = 2     # 硬拒绝连续次数，达到后按重关联吸附实测位置，防止饿死轨迹
+GATE_FLOOR = .04   # 门控噪声下限(按体型比例)，避免收敛轨迹把真实位移误判为抖动
+SIZE_WINDOW = 7       # 宽高滑动窗口帧数(6fps约1.2秒)，保存历史融合输出
+SIZE_GATE = 8.        # 宽高马氏距离门限：对窗口中位数、按测量噪声归一
+SIZE_SNAP = 3         # 离群事件数，彼此一致且持续则按尺寸重关联接受
+SIZE_EVENT_TTL = 2.0  # 离群事件有效期(秒)，过期不再累计
+SIZE_MIN_SPAN = .30   # 离群事件最小持续时长(秒)，短暂碎片不触发尺寸重关联
 
 
 def prediction_conflict(a, b):
@@ -111,6 +120,7 @@ class _Observation:
     partial: bool = False
     upper: bool = False
     detection: np.ndarray | None = None  # NMS 专用，补全/姿态融合前的主检测
+    raw: np.ndarray | None = None  # 补全/姿态处理前的原始宽高，供尺寸模块判异常
 
 
 @dataclass(frozen=True)
@@ -285,13 +295,14 @@ def _observations(dets, poses, high, tracks, now, continuity, candidates=None, n
             continue
         if candidates is not None and candidates.reject(b, tracks, poses, now):
             continue
+        raw = b[2:] - b[:2]
         b, partial = _complete_fragment(b, tracks, dets, poses, now)
         if nms is None and any(same_box(b, o.box) and
                                not _separate_people(b, o.box, context, now) for o in obs):
             continue
         required = (1 if score >= max(high, .55) else 2) if score >= high else 0
         obs.append(_Observation(b, score, required, partial=partial,
-                                detection=row if nms else None))
+                                detection=row if nms else None, raw=raw))
     if poses is None:
         return obs
     for p in sorted(poses, key=lambda r: -r[4]):
@@ -305,7 +316,8 @@ def _observations(dets, poses, high, tracks, now, continuity, candidates=None, n
             if (context and joints == 3 and score >= .55 and max(p[7:20:3]) > .50
                     and max(p[22], p[25]) > .30 and min(b[0], b[1], 1-b[2], 1-b[3]) < EDGE_MARGIN
                     and not any(prediction_conflict(b, o.box) for o in obs)):
-                obs.append(_Observation(b, score, 0, pose_only=True, partial=True))
+                obs.append(_Observation(b, score, 0, pose_only=True, partial=True,
+                                        raw=b[2:] - b[:2]))
             continue
         closest = max(obs, key=lambda o: iou(o.box, b), default=None)
         if closest and (iou(closest.box, b) >= .25 or same_box(b, closest.box)):
@@ -338,7 +350,8 @@ def _observations(dets, poses, high, tracks, now, continuity, candidates=None, n
                for o in obs):
             continue
         required = 3 if score >= .55 and joints >= 6 else 0
-        obs.append(_Observation(b, score, required, True, upper=min(p[7], p[22], p[25]) > .40))
+        obs.append(_Observation(b, score, required, True, upper=min(p[7], p[22], p[25]) > .40,
+                                raw=b[2:] - b[:2]))
     return obs
 
 
@@ -355,6 +368,7 @@ class _Track:
         self.last_det = -math.inf if obs.pose_only else now
         self.detection = obs.detection
         self.hits = 1
+        self.gated = 0
         self.confirmed = obs.required == 1
         self.score = obs.score
         self.anchor = self.state[:2].copy()
@@ -367,6 +381,8 @@ class _Track:
         self.recent = deque([now], maxlen=5)
         self.coast = COAST
         self.lower = None
+        self.sizes = deque(maxlen=SIZE_WINDOW)
+        self.size_events = deque(maxlen=SIZE_WINDOW)
         self.last_part = -math.inf
         self.partial = obs.partial
         self.window = _BoxWindow() if window else None
@@ -389,16 +405,28 @@ class _Track:
         self.cov = f @ self.cov @ f.T + (g * (1.4*self.size)**2) @ g.T
 
     def correct(self, obs, now, *, relink=False):
-        self.detection = obs.detection
+        """模块化更新：检测框输入 → 中心马氏门控 → 卡尔曼更新 → 尺寸窗口滤波。
+        异常观测不执行本帧更新，画面显示卡尔曼预测框；宽高异常由滑动窗口剔除。"""
         size = obs.box[2:] - obs.box[:2]
+        innovation = obs.box[:2] + .5*size - self.state[:2]
+        sigma = self.size * (.035 + .04 * (1-obs.score) + .025 * obs.pose_only)
+        innovation, reject, relink = self._gate_center(
+            innovation, size, sigma, obs.score, relink)
+        if reject:
+            return False
+        self.gated = 0
+        self.detection = obs.detection
         if relink:
             # 跳变前的速度不再可靠，直接跟到实测位置，避免把跳变外推到下一帧。
             self.state[:2] = obs.box[:2] + .5*size
             self.state[2:] = 0.
             self.cov = np.diag(np.r_[.04*self.size, 1.15*self.size] ** 2)
+            innovation = obs.box[:2] + .5*size - self.state[:2]
+            # 位置重关联后历史尺寸不再可信（目标或姿态可能已改变），重建窗口。
+            self.sizes.clear()
+            self.size_events.clear()
         self.occluded = False
         self.partial = obs.partial
-        innovation = obs.box[:2] + .5*size - self.state[:2]
         if not obs.pose_only:
             self.last_det = now
             if not obs.partial:
@@ -420,7 +448,6 @@ class _Track:
             anchored = np.abs(np.abs(innovation) - change*.5) < .15*np.maximum(size, self.size)
             innovation[anchored & (change > .25*self.size)] *= alpha
         # 急转或突然起步时增大相应轴的过程噪声，静止时更信任先验。
-        sigma = self.size * (.035 + .04 * (1-obs.score) + .025 * obs.pose_only)
         extra = np.maximum(np.abs(innovation) - 2*sigma, 0)
         # 从静止起步时快速释放已收敛的低速先验。
         if self.still:
@@ -430,8 +457,9 @@ class _Track:
         gain = np.linalg.solve(self.cov[:2, :2] + noise, self.cov[:2]).T
         self.state += gain @ innovation
         self.cov -= gain @ self.cov[:2]
-        # 尺寸单独平滑，弯腰引起的宽高变化不作为速度外推。
-        self.size += alpha * (size - self.size)
+        # 尺寸滤波模块：滑动窗口剔除异常后平滑，历史只保存融合输出。
+        self._update_size(size, obs.raw if obs.raw is not None else size,
+                          sigma, alpha, now)
         if obs.score >= .40 and not obs.partial:
             self.last_strong = now
         center = self.state[:2]
@@ -448,6 +476,57 @@ class _Track:
         self.confirmed |= bool(obs.required and self.hits >= obs.required)
         if self.window:
             self.window.record(self, obs, now)
+        return True
+
+    def _gate_center(self, innovation, size, sigma, score, relink):
+        """门控模块：卡尔曼预测框与检测框按马氏距离判断异常。
+        异常弱观测直接拒绝，本帧不执行update、画面显示预测框；单边伸缩
+        (起身/弯腰)属边缘延伸而非平移跳变，豁免并交给尺寸模块处理。"""
+        if relink or self.hits < 4:
+            return innovation, False, relink
+        gate = self.cov[:2, :2] + np.diag(
+            np.maximum(sigma, GATE_FLOOR*self.size)**2)
+        d2 = float(innovation @ np.linalg.solve(gate, innovation))
+        if d2 <= GATE_SOFT**2:
+            return innovation, False, relink
+        change = np.abs(size - self.size)
+        edge = np.abs(np.abs(innovation) - change*.5) < .15*np.maximum(size, self.size)
+        if np.any(edge & (change > .25*self.size)):
+            return innovation, False, relink
+        if d2 > GATE_HARD**2 and score < .55:
+            if self.gated < GATED_SNAP:
+                self.gated += 1
+                return innovation, True, relink
+            # 连续强偏离仍未回归：目标真的移动了，按重关联吸附实测位置。
+            return innovation, False, True
+        # 限幅跟随：方向保留、幅度封顶，平滑追赶而不过冲。
+        return innovation * math.sqrt(GATE_SOFT**2 / d2), False, relink
+
+    def _update_size(self, size, raw, sigma, alpha, now):
+        """尺寸滤波模块：以历史N帧融合输出的中位数为预测宽高，补全前的
+        原始宽高残差按测量噪声归一成马氏距离判异常抖动。异常帧宽高保持
+        不变(不向测量收敛)；离群事件彼此一致且持续超过SIZE_MIN_SPAN时，
+        判定为真实尺寸变化(走近/起身/转身)，按尺寸重关联接受并重建窗口。
+        窗口每帧追加最新融合输出，递归保证历史宽高都是卡尔曼预测+归一化
+        处理的洁净数据。"""
+        if len(self.sizes) >= 3:
+            med = np.median(np.asarray(self.sizes), axis=0)
+            scale = np.maximum(sigma, GATE_FLOOR*self.size)
+            if float(np.sum(((raw - med)/scale)**2)) > SIZE_GATE**2:
+                events = [e for e in self.size_events if now - e[0] <= SIZE_EVENT_TTL]
+                events.append((now, raw.copy()))
+                self.size_events.clear()
+                self.size_events.extend(events)
+                values = np.asarray([e[1] for e in events])
+                if (len(events) >= SIZE_SNAP
+                        and events[-1][0] - events[0][0] >= SIZE_MIN_SPAN
+                        and np.max(np.ptp(values, axis=0)/med) < .15):
+                    self.size = size.copy()   # 尺寸重关联：接受真实变化
+                    self.sizes.clear()
+                    self.sizes.append(self.size.copy())
+                return                      # 异常帧：保持当前滤波宽高稳定
+        self.size += alpha * (size - self.size)
+        self.sizes.append(self.size.copy())
 
     def _motion_limit(self):
         """按最后实测时的运动方向判断离场，不能用漏检后已衰减的速度。"""
@@ -604,8 +683,9 @@ class AdaptiveTracker:
         self._time = None
 
     @staticmethod
-    def _match(tracks, observations, used, now, *, strong=False):
-        """按几何相似度一对一关联。每帧每条轨迹只能被修正一次。"""
+    def _match(tracks, observations, used, now, *, strong=False, gated=None):
+        """按几何相似度一对一关联。每帧每条轨迹只能被修正一次。
+        门控拒绝的观测记入 gated：本帧不再建新轨或重关联，避免抖动闪现新 ID。"""
         if not tracks or not observations:
             return
         pairs = []
@@ -640,8 +720,10 @@ class AdaptiveTracker:
                 o = observations[i]
                 if o.pose_only and not o.required and not t.confirmed:
                     t.confirmed = True  # 已通过上面的跨帧主检测校验
-                t.correct(o, now)
-                used.add(i)
+                if t.correct(o, now):
+                    used.add(i)
+                elif gated is not None:
+                    gated.add(i)
 
     def update(self, dets, ts_ms, poses=None, gray=None):
         now = ts_ms / 1000
@@ -667,6 +749,7 @@ class AdaptiveTracker:
         observations = _observations(dets, poses, self.high, self.tracks, now,
                                      self.continuity, self.candidates, self.nms)
         used = set()
+        gated = set()
         # 先分配有主检测支持的位置，再尝试重关联，避免偏移姿态抢占旧 ID。
         high, low, skeletons = {}, {}, {}
         for i, o in enumerate(observations):
@@ -677,26 +760,27 @@ class AdaptiveTracker:
                 high[i] = o
             else:
                 low[i] = o
-        self._match(established, high, used, now, strong=True)
-        self._match(established, low, used, now)
+        self._match(established, high, used, now, strong=True, gated=gated)
+        self._match(established, low, used, now, gated=gated)
         recent = {t: t.box for t in established
                   if t.confirmed and 0 < now-t.last_hit <= RELINK_WINDOW}
         unmatched = {i: o.box for i, o in enumerate(observations)
-                     if i not in used and not o.pose_only and o.required}
+                     if i not in used and i not in gated
+                     and not o.pose_only and o.required}
         for t, i in relink_pairs(recent, unmatched):
             t.correct(observations[i], now, relink=True)
             used.add(i)
         # 尚未确认的纯姿态候选最后分配，即使位置更近也不能截走已确认的 ID。
-        self._match(tentative_poses, high, used, now, strong=True)
-        self._match(tentative_poses, low, used, now)
-        self._match(established, skeletons, used, now)
-        self._match(tentative_poses, skeletons, used, now)
+        self._match(tentative_poses, high, used, now, strong=True, gated=gated)
+        self._match(tentative_poses, low, used, now, gated=gated)
+        self._match(established, skeletons, used, now, gated=gated)
+        self._match(tentative_poses, skeletons, used, now, gated=gated)
 
         # 局部复检每五帧才有一次，检测候选等待下一次佐证。纯姿态候选须连续。
         self.tracks = [t for t in self.tracks if t.confirmed or t.last_hit == now
                        or now-t.last_det <= .38]
         for i, o in enumerate(observations):
-            if i in used or not o.required:
+            if i in used or i in gated or not o.required:
                 continue
             if o.pose_only and any(t.confirmed and prediction_conflict(t.box, o.box)
                                    for t in self.tracks):
