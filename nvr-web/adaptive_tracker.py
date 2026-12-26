@@ -25,7 +25,7 @@ GATE_SOFT = 5.     # 马氏距离软门限，超出的观测限幅后仍参与�
 GATE_HARD = 6.5    # 马氏距离硬门限，弱观测强偏离按漏检滑行，画面显示预测框
 GATED_SNAP = 2     # 硬拒绝连续次数，达到后按重关联吸附实测位置，防止饿死轨迹
 GATE_FLOOR = .04   # 门控噪声下限(按体型比例)，避免收敛轨迹把真实位移误判为抖动
-SIZE_WINDOW = 7       # 宽高滑动窗口帧数(6fps约1.2秒)，保存历史融合输出
+SIZE_WINDOW = 4       # 宽高和离群事件各保留最近 4 次，2 FPS 连续采样时首尾相距 1.5 秒
 SIZE_GATE = 8.        # 宽高马氏距离门限：对窗口中位数、按测量噪声归一
 SIZE_SNAP = 3         # 离群事件数，彼此一致且持续则按尺寸重关联接受
 SIZE_EVENT_TTL = 2.0  # 离群事件有效期(秒)，过期不再累计
@@ -383,6 +383,7 @@ class _Track:
         self.lower = None
         self.sizes = deque(maxlen=SIZE_WINDOW)
         self.size_events = deque(maxlen=SIZE_WINDOW)
+        self.size_consistent_since = None
         self.last_part = -math.inf
         self.partial = obs.partial
         self.window = _BoxWindow() if window else None
@@ -425,6 +426,7 @@ class _Track:
             # 位置重关联后历史尺寸不再可信（目标或姿态可能已改变），重建窗口。
             self.sizes.clear()
             self.size_events.clear()
+            self.size_consistent_since = None
         self.occluded = False
         self.partial = obs.partial
         if not obs.pose_only:
@@ -513,18 +515,26 @@ class _Track:
             med = np.median(np.asarray(self.sizes), axis=0)
             scale = np.maximum(sigma, GATE_FLOOR*self.size)
             if float(np.sum(((raw - med)/scale)**2)) > SIZE_GATE**2:
-                events = [e for e in self.size_events if now - e[0] <= SIZE_EVENT_TTL]
+                # 先让有界队列淘汰最早的观测，避免把第 5 次也计入一致性判断。
+                events = self.size_events
+                while events and now - events[0][0] > SIZE_EVENT_TTL:
+                    events.popleft()
                 events.append((now, raw.copy()))
-                self.size_events.clear()
-                self.size_events.extend(events)
                 values = np.asarray([e[1] for e in events])
-                if (len(events) >= SIZE_SNAP
-                        and events[-1][0] - events[0][0] >= SIZE_MIN_SPAN
-                        and np.max(np.ptp(values, axis=0)/med) < .15):
+                if len(events) < SIZE_SNAP or np.max(np.ptp(values, axis=0)/med) >= .15:
+                    self.size_consistent_since = None
+                    return
+                # 15 FPS 下 4 帧只覆盖 0.2 秒。窗口只判断一致性，连续满足
+                # 条件的起点独立计时，避免旧观测出队后永远达不到 0.3 秒。
+                if self.size_consistent_since is None:
+                    self.size_consistent_since = events[0][0]
+                if now - self.size_consistent_since >= SIZE_MIN_SPAN:
                     self.size = size.copy()   # 尺寸重关联：接受真实变化
                     self.sizes.clear()
                     self.sizes.append(self.size.copy())
+                    self.size_consistent_since = None
                 return                      # 异常帧：保持当前滤波宽高稳定
+        self.size_consistent_since = None
         self.size += alpha * (size - self.size)
         self.sizes.append(self.size.copy())
 

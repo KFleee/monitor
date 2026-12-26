@@ -119,6 +119,29 @@ class IoUPoseTests(unittest.TestCase):
 
 
 class TrackingTests(unittest.TestCase):
+    def test_size_consistency_uses_only_last_four_events(self):
+        tr = AdaptiveTracker(.4, continuity=False)
+        # 2 FPS 下第 5 次离群观测到来时，第 1 次还在两秒期限内，
+        # 但必须退出四帧窗口，否则真实的持续尺寸变化仍会被拒绝。
+        heights = []
+        for i, height in enumerate([100] * 7 + [185, 160, 160, 160, 160]):
+            half = height / 960
+            row = np.array([[.3, .5-half, .4, .5+half, .85]], np.float32)
+            box, = tr.update(row, i * 500)
+            self.assertEqual(box[0], 1)
+            heights.append(box[4] * 480)
+        np.testing.assert_allclose(heights[-5:], [100, 100, 100, 100, 160], atol=.1)
+
+    def test_four_frame_size_window_keeps_minimum_duration_at_15fps(self):
+        tr = AdaptiveTracker(.4, continuity=False)
+        for i in range(7):
+            tr.update(det(), i * 67)
+        for i in range(6):
+            row = np.array([[.2, .14, .3, .46, .85]], np.float32)
+            box, = tr.update(row, (7 + i) * 67)
+            # 从首次变化到第 5 帧只有 268 ms，第 6 帧达到 335 ms。
+            self.assertAlmostEqual(box[4], .20 if i < 5 else .32, delta=.001)
+
     def test_motion_and_short_occlusion(self):
         tr = AdaptiveTracker()
         for i in range(18):
