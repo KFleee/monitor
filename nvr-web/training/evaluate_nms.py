@@ -86,7 +86,7 @@ def main():
         import versioning as v
         entry = v.read(v.REGISTRY)["versions"][args.version]
         data = v.snapshot(args.version, entry)
-        exports = entry["exports"]
+        exports = entry.get("deployment", entry)["exports"]
         for file, digest in exports.items():
             v.verify(ROOT/file, digest)
         model = ROOT / next(key.split(".mlpackage/")[0]+".mlpackage"

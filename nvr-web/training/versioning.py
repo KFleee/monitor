@@ -25,6 +25,9 @@ DATA_ROUTES = {f"{group}_{method}": stages for group in ("new", "combined")
 INPUT_ROUTES = {f"{group}_{method}": stages for group in ("original", "mixed")
                 for method, stages in ROUTES.items()}
 BASE_ROUTES = {f"base_{method}": stages for method, stages in ROUTES.items()}
+INFERENCE_ROUTES = {**BASE_ROUTES, "deployed_full": ROUTES["full"]}
+V4_ROUTES = {f"{start}_{method}": stages for start in ("v3a", "v3c", "base")
+             for method, stages in ROUTES.items()}
 
 
 def read(path):
@@ -95,9 +98,31 @@ def plan(registry, requested=None):
         base = versions["base"]
         route_sources = {route: dict(version="base", weights=base["weights"], sha256=base["sha256"])
                          for route in BASE_ROUTES}
+    policy = registry.get("inference_inputs", {}).get(version)
+    source = "dataset-labeled"
+    baseline = previous
+    if policy:
+        if routes is not ROUTES or registry["deployed"] != previous:
+            raise ValueError("推理输入对照需要上一版的部署权重和独立的训练计划")
+        parent = parent["deployment"]
+        baseline = parent["name"]
+        source = policy["source"]
+        if version == "v4":
+            if baseline != "v3-A" or policy.get("inherit_splits") != previous:
+                raise ValueError("v4 需要 v3-A、v3-C 及 v3 的固定划分")
+            routes = V4_ROUTES
+            starts = {"v3a": (baseline, parent), "v3c": ("v3-C", versions[previous]["retained"]["v3-C"]),
+                      "base": ("base", versions["base"])}
+        else:
+            routes = INFERENCE_ROUTES
+            starts = {"deployed": (baseline, parent), "base": ("base", versions["base"])}
+        for route in routes:
+            key, entry = starts[route.split("_")[0]]
+            route_sources[route] = dict(version=key, weights=entry["weights"], sha256=entry["sha256"])
     return dict(version=version, parent=previous, weights=parent["weights"], sha256=parent["sha256"],
-                source="dataset-labeled", dataset=dataset_path(version), common=COMMON, routes=routes,
+                source=source, dataset=dataset_path(version), common=COMMON, routes=routes,
                 new_only_routes=[r for r in routes if r.startswith("new_")],
+                **({"inference_input": policy, "baseline": baseline} if policy else {}),
                 **({"input_comparison": comparison} if comparison else {}),
                 **({"route_sources": route_sources} if route_sources else {}),
                 selection="val mAP50-95, recall@0.40, fewer empty false alarms, precision@0.40")
@@ -109,7 +134,7 @@ def history(registry):
 
 
 def candidates(run, spec):
-    return {spec["parent"]: verify(WEB / spec["weights"], spec["sha256"]),
+    return {spec.get("baseline", spec["parent"]): verify(WEB / spec["weights"], spec["sha256"]),
             **{route: run / route / list(stages)[-1] / "weights/best.pt"
                for route, stages in spec["routes"].items()}}
 
@@ -147,7 +172,7 @@ def accept(registry, run, spec, route):
     decision = read(run / "comparison.json")
     val = read(run / "val_metrics.json")
     test = read(run / "test_metrics.json")
-    if decision != summarize(val, spec["parent"]) or test["split"] != "test":
+    if decision != summarize(val, spec.get("baseline", spec["parent"])) or test["split"] != "test":
         raise ValueError("评估结果与已锁定的比较不一致")
     for key in ("manifest_sha256", "weights_sha256"):
         if test[key] != decision[key]:

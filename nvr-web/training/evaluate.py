@@ -118,8 +118,10 @@ def aggregate(results, samples, cohorts=None, empty_neg=None):
 
 def contrasts(report):
     """在同一划分上计算改变单个训练条件的指标差。"""
-    from versioning import BASE_ROUTES, DATA_ROUTES, INPUT_ROUTES
-    if INPUT_ROUTES.keys() <= report["models"].keys():
+    from versioning import BASE_ROUTES, DATA_ROUTES, INPUT_ROUTES, INFERENCE_ROUTES, V4_ROUTES
+    v4 = V4_ROUTES.keys() <= report["models"].keys()
+    inference = INFERENCE_ROUTES.keys() <= report["models"].keys()
+    if v4 or inference or INPUT_ROUTES.keys() <= report["models"].keys():
         lines = ["## 训练路线对照", "",
                  "各路线使用相同的真实子码流评估集。AP 和召回率的差值以百分点计，误报为图片数变化。"
                  "召回和空景误报的置信度为 0.40。", "",
@@ -130,7 +132,19 @@ def contrasts(report):
             ("原图组改为两阶段", "original_two_stage", "original_full"),
             ("混合组改为两阶段", "mixed_two_stage", "mixed_full"),
         ]
-        if BASE_ROUTES.keys() <= report["models"].keys():
+        if v4:
+            pairs = [(f"{name} 全量改为两阶段", f"{prefix}_two_stage", f"{prefix}_full")
+                     for prefix, name in (("v3a", "v3-A"), ("v3c", "v3-C"), ("base", "基座"))]
+            for method, label in (("full", "全量"), ("two_stage", "两阶段")):
+                pairs.extend([(f"{label}起点由基座改为 v3-A", f"v3a_{method}", f"base_{method}"),
+                              (f"{label}起点由基座改为 v3-C", f"v3c_{method}", f"base_{method}"),
+                              (f"{label}起点由 v3-A 改为 v3-C", f"v3c_{method}", f"v3a_{method}")])
+        elif inference:
+            pairs = [
+                ("基座全量改为两阶段", "base_two_stage", "base_full"),
+                ("全量起点由基座改为线上权重", "deployed_full", "base_full"),
+            ]
+        elif BASE_ROUTES.keys() <= report["models"].keys():
             pairs.extend([
                 ("原图全量从原始基座起训", "base_full", "original_full"),
                 ("原图两阶段从原始基座起训", "base_two_stage", "original_two_stage"),
@@ -264,8 +278,9 @@ def evaluate(run, dataset, split, *, interim=None):
         if dataset.resolve() != run_dataset(run):
             raise ValueError("评估目录与本版训练快照不一致")
         weights = candidates(run, spec)
+        baseline = spec.get("baseline", spec["parent"])
         if interim is not None:
-            weights = {key: weights[key] for key in (spec["parent"], interim)}
+            weights = {key: weights[key] for key in (baseline, interim)}
     else:
         weights = {name: ROOT / "models" / f"{name}.pt" for name in ("yolo26s", "yolo26n")}
         weights.update({s: run / s / "weights" / "best.pt" for s in ("stage1", "stage2")})
@@ -306,7 +321,7 @@ def evaluate(run, dataset, split, *, interim=None):
                                 project=str(run / "metrics" / ("interim" if interim else split)),
                                 name=name, exist_ok=True)
             scores = dict(map50=float(metrics.box.map50), map50_95=float(metrics.box.map))
-            if spec.get("input_comparison"):
+            if spec.get("input_comparison") or spec.get("inference_input"):
                 scores["map75"] = float(metrics.box.map75)
             if not all(map(math.isfinite, scores.values())):
                 raise ValueError(f"无效的 mAP 指标 {name}")
@@ -320,7 +335,7 @@ def evaluate(run, dataset, split, *, interim=None):
         del results, model
         gc.collect()
     if spec and split == "val" and interim is None:
-        decision = summarize(report, spec["parent"])
+        decision = summarize(report, baseline)
         report["comparison"] = decision
         write(run / "comparison.json", decision)
     out = run / (f"interim_{interim}" if interim else f"{split}_metrics")

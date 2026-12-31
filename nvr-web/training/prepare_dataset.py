@@ -62,7 +62,7 @@ def split_channel(records, seed, channel):
                 pool.pop()["split"] = split
 
 
-def read_source(source, *, deduplicate=False):
+def read_source(source, *, deduplicate=False, confirmed=None):
     images = {p for p in source.rglob("*") if p.suffix.lower() in (".jpg", ".jpeg", ".png")}
     annotations = set(source.rglob("*.json"))
     if not images or {p.with_suffix(".json") for p in images} != annotations:
@@ -80,10 +80,12 @@ def read_source(source, *, deduplicate=False):
         doc = json.loads(raw)
         if doc["imagePath"] != image.name or not isinstance(doc["shapes"], list):
             raise ValueError(f"{rel} 标注文件结构异常或图片名不匹配")
-        if doc.get("checked") is not True:
+        # 本批已确认的残留标记仅对锁定的 JSON 原文有效。
+        approved = (confirmed or {}).get(rel) == sha256(raw).hexdigest()
+        if not approved and doc.get("checked") is not True:
             excluded.append({"source": rel, "reason": "unchecked"})
             continue
-        if any(s.get("review_status") == "pending" for s in doc["shapes"]):
+        if not approved and any(s.get("review_status") == "pending" for s in doc["shapes"]):
             excluded.append({"source": rel, "reason": "pending"})
             continue
         data = image.read_bytes()
@@ -145,6 +147,38 @@ def assign_splits(records, seed, previous=()):
     return sum(map(len, new.values()))
 
 
+def extend_snapshot(records, previous, excluded, policy, slots):
+    """固定上一版训练、验证和测试归属，禁止更早的留出图片回流。"""
+    if not previous or previous[-1].parent.parent.name != policy["inherit_splits"]:
+        raise ValueError("历史快照与继承计划不符")
+    seen = {}
+    parent = {}
+    for path in previous:
+        with path.open(newline="") as f:
+            for row in csv.DictReader(f):
+                key = row["image_sha256"]
+                if seen.setdefault(key, row["split"]) != row["split"]:
+                    raise ValueError(f"历史划分冲突 {key}")
+                if path == previous[-1]:
+                    parent[key] = row
+    if excluded or not parent.keys() <= slots.keys() or {r["image_sha256"] for r in records} != slots.keys():
+        raise ValueError("未覆盖完整的历史快照和本批标注")
+    for r in records:
+        key = r["image_sha256"]
+        slot = slots[key]
+        if r["source"] != slot["image"] or r["json_sha256"] != slot["json_sha256"]:
+            raise ValueError(f"原图路径或标注与导入清单不符 {r['source']}")
+        if key in parent:
+            old = parent[key]
+            if (slot["cohort"] != "inherited" or slot["split"] != old["split"]
+                    or slot["image"] != old["source"] or slot["json_sha256"] != old["json_sha256"]):
+                raise ValueError(f"历史划分或标注被修改 {r['source']}")
+        elif key in seen or slot["split"] != "train" or slot["cohort"] != "new":
+            raise ValueError(f"新增训练样本与历史记录冲突 {r['source']}")
+        r.update(split=slot["split"], cohort=slot["cohort"])
+    return len(slots) - len(parent)
+
+
 def assign_input_splits(records, previous, source, excluded, policy):
     """历史留出集只作回归检查。新增组按采集时段固定，变体不单独入库。"""
     from versioning import verify
@@ -157,6 +191,8 @@ def assign_input_splits(records, previous, source, excluded, policy):
             if digest in slots or row["split"] not in SPLITS:
                 raise ValueError(f"划分清单重复或无效 {digest}")
             slots[digest] = row
+    if policy.get("inherit_splits"):
+        return extend_snapshot(records, previous, excluded, policy, slots)
     inherited = {}
     for path in previous:
         with path.open(newline="") as f:
@@ -179,6 +215,8 @@ def assign_input_splits(records, previous, source, excluded, policy):
                 excluded.append(dict(source=r["source"], reason="outside_input_plan"))
                 continue
             row = slots[key]
+            if "json_sha256" in row and (r["json_sha256"] != row["json_sha256"] or r["source"] != row["image"]):
+                raise ValueError(f"标注与导入清单不符 {r['source']}")
             with Image.open(source / r["source"]) as image:
                 size = image.size
             if size != (int(row["width"]), int(row["height"])) or row["channel"] != r["channel"]:
@@ -194,18 +232,45 @@ def assign_input_splits(records, previous, source, excluded, policy):
     if not hd or not any(r["cohort"] == "inherited" for r in keep) or any(
             chs != expected for chs in channels.values()):
         raise ValueError("输入对照需要历史训练图、高清训练图和各目标通道已复核的训练、验证、测试样本")
+    if policy.get("downsample"):
+        expected_keys = slots.keys() | {k for k, split in inherited.items() if split == "train"}
+        if excluded or {r["image_sha256"] for r in keep} != expected_keys:
+            raise ValueError("必须完整覆盖历史训练集和本批去重后的全部标注")
     records[:] = keep
     return sum(r["cohort"] == "new" for r in records)
 
 
-def prepare(source, output, seed, previous=(), *, version=None, compare_data=False, input_comparison=None):
+def inference_image(data, policy):
+    """与 detector.NativeLink.send 相同的等比缩小，PNG 无损保存，补边交给加载器。"""
+    import cv2
+    import numpy as np
+
+    frame = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+    h, w = frame.shape[:2]
+    longest = max(h, w)
+    size = policy["long_side"]
+    if longest <= size:
+        return None
+    if policy["downsample"] != "INTER_AREA":
+        raise ValueError("降采样方式与推理不符")
+    target = tuple(max(1, round(x * size / longest)) for x in (w, h))
+    resized = cv2.resize(frame, target, interpolation=cv2.INTER_AREA)
+    ok, png = cv2.imencode(".png", resized)
+    if not ok:
+        raise ValueError("无法保存降采样图")
+    return png.tobytes()
+
+
+def prepare(source, output, seed, previous=(), *, version=None, compare_data=False, input_comparison=None,
+            inference_input=None):
     if output.exists() or output.is_symlink():
         raise FileExistsError(f"保留已有数据，请指定新的 --output 目录 {output}")
     if output.is_relative_to(source):
         raise ValueError("输出目录不能位于原始数据内")
-    records, excluded = read_source(source, deduplicate=bool(input_comparison))
-    if input_comparison:
-        added = assign_input_splits(records, previous, source, excluded, input_comparison)
+    records, excluded = read_source(source, deduplicate=bool(input_comparison),
+                                    confirmed=(inference_input or {}).get("confirmed"))
+    if input_comparison or inference_input:
+        added = assign_input_splits(records, previous, source, excluded, input_comparison or inference_input)
     else:
         added = assign_splits(records, seed, previous)
     groups = defaultdict(list)
@@ -221,8 +286,12 @@ def prepare(source, output, seed, previous=(), *, version=None, compare_data=Fal
                 (staging / part / split).mkdir(parents=True)
         manifest = staging / "manifest.csv"
         with manifest.open("w", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=["source", "channel", "split", "cohort", "boxes", "clipped",
-                                                   "image_sha256", "json_sha256", "label_sha256"])
+            fields = ["source", "channel", "split", "cohort", "boxes", "clipped",
+                      "image_sha256", "json_sha256", "label_sha256"]
+            if inference_input:
+                fields += ["input_name", "input_sha256"]
+                (staging / "originals").mkdir()
+            writer = csv.DictWriter(f, fieldnames=fields)
             writer.writeheader()
             for r in records:
                 image = source / r["source"]
@@ -234,7 +303,16 @@ def prepare(source, output, seed, previous=(), *, version=None, compare_data=Fal
                 raw = annotation.read_bytes()
                 if sha256(raw).hexdigest() != r["json_sha256"]:
                     raise ValueError(f"生成过程中标注被修改 {annotation}")
-                (staging / "images" / split / image.name).write_bytes(data)
+                name = image.name
+                if inference_input:
+                    png = inference_image(data, inference_input)
+                    if png is not None:
+                        if split != "train":
+                            raise ValueError("留出集不允许高清图")
+                        (staging / "originals" / name).write_bytes(data)
+                        name, data = image.with_suffix(".png").name, png
+                    r.update(input_name=name, input_sha256=sha256(data).hexdigest())
+                (staging / "images" / split / name).write_bytes(data)
                 (staging / "annotations" / split / annotation.name).write_bytes(raw)
                 labels = r.pop("labels").encode()
                 (staging / "labels" / split / (image.stem + ".txt")).write_bytes(labels)
@@ -247,10 +325,15 @@ def prepare(source, output, seed, previous=(), *, version=None, compare_data=Fal
                        clipped_boxes=sum(r["clipped"] for r in records),
                        splits=stats(records), channels={ch: stats(rows) for ch, rows in sorted(groups.items())},
                        manifest_sha256=sha256(manifest.read_bytes()).hexdigest())
-        if input_comparison:
-            summary["input_comparison"] = input_comparison
-            summary["val_fraction"] = summary["splits"]["val"]["images"] / added
-            summary["test_fraction"] = summary["splits"]["test"]["images"] / added
+        if input_comparison or inference_input:
+            if inference_input:
+                summary["inference_input"] = inference_input
+                summary["downsampled"] = sum(r["input_sha256"] != r["image_sha256"] for r in records)
+            else:
+                summary["input_comparison"] = input_comparison
+            denominator = len(records) if (inference_input or {}).get("inherit_splits") else added
+            summary["val_fraction"] = summary["splits"]["val"]["images"] / denominator
+            summary["test_fraction"] = summary["splits"]["test"]["images"] / denominator
         (staging / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
                                               encoding="utf-8")
         yaml = (f"path: {json.dumps(str(output), ensure_ascii=False)}\n"

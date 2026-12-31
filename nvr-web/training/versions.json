@@ -26,6 +26,29 @@
         "pos/ch09_20261225_030746_506.jpg": "d2d9207b32a9dcf905ebcdab3691fd08e5e1f295f21c75da513b465520677618",
         "motion/ch09_20261223_030231_095.jpg": "3bf0567a761556ddef1b1c39611873662bc4392ebbc63bd6361017e1ed87766a"
       }
+    },
+    "v4": {
+      "source": "training-output/v4-import/source",
+      "split_manifest": "training-output/v4-import/split.csv",
+      "split_sha256": "97effae1ee2ff9e5d7d263b7060cee93ddb63e90ee13aba74739b3189bfe70ed",
+      "hd_size": [
+        1920,
+        1080
+      ],
+      "stream_size": [
+        640,
+        480
+      ],
+      "downsample": "INTER_AREA",
+      "long_side": 640,
+      "confirmed": {
+        "pos/ch06_20261225_090842_199.jpg": "2167c041f2fdd74cfd7285ce3d9f3cc65627be0994aa3167e6a342cb349e2af0",
+        "pos/ch06_20261225_142755_558.jpg": "0802b131c4ddf32d6d26acfc4ccccb770200ed85527c585759bd2e05742b76a9",
+        "pos/ch05_20261225_030042_312.jpg": "419015048e4e6f47179a114a8fc87a8bb93efdc1867b23ed3a35c5aa6bfca848",
+        "pos/ch09_20261225_030746_506.jpg": "d2d9207b32a9dcf905ebcdab3691fd08e5e1f295f21c75da513b465520677618",
+        "motion/ch09_20261223_030231_095.jpg": "3bf0567a761556ddef1b1c39611873662bc4392ebbc63bd6361017e1ed87766a"
+      },
+      "inherit_splits": "v3"
     }
   },
   "versions": {
@@ -113,7 +136,26 @@
         "models/yolo26s_person_v2_640.mlpackage/Data/com.apple.CoreML/weights/weight.bin": "63097b77bc7b12a38f64a89837183fe9e8549be8481d6c6c6b22a6b0b0676aee",
         "models/yolo26s_person_v2_640.mlpackage/Manifest.json": "ef9eb66797452d1c92425252a8cbfc171bf63346405b8487e645ce1f77d9cd44"
       },
-      "deployed_onnx_sha256": "afb48976687a4738515cb477eb685dae365f55f6973b890a6ef2587d8e950c56"
+      "deployed_onnx_sha256": "650bf649dc05dd2c6c50767b36f61b06a841d8295ba16b3cbaf0330f5d2ebd38",
+      "deployment": {
+        "candidate": "base_full",
+        "name": "v2-E",
+        "initialized_from": "base",
+        "run": "training-output/v2-base",
+        "best_epoch": 50,
+        "trained_best": "training-output/v2-base/base_full/unfrozen/weights/best.pt",
+        "trained_best_sha256": "94ff4e1ea03ecd57a5c01ae7514979e1a00ab84995c185c57703edd6b19c9203",
+        "weights": "models/yolo26s_person_v2e_640.pt",
+        "sha256": "29ba56a86020fd57423d019b9883ee107293e446b8dee022ef17edbc4e983c66",
+        "exports": {
+          "models/yolo26s_person_v2e_640.onnx": "650bf649dc05dd2c6c50767b36f61b06a841d8295ba16b3cbaf0330f5d2ebd38",
+          "models/yolo26s_person_v2e_640.mlpackage/Data/com.apple.CoreML/model.mlmodel": "76d2ce9fc8ed2504898493875601c9a0926680bc07baf3e2177633d23631e2a1",
+          "models/yolo26s_person_v2e_640.mlpackage/Data/com.apple.CoreML/weights/weight.bin": "e2b9551d47604b84f6ffee20317fefd48ee26db6dc855f49745d6711af47c328",
+          "models/yolo26s_person_v2e_640.mlpackage/Manifest.json": "5f7cfaa42fcee71a4c7562d89b15f5c34edee9f60bcde1e100e41c35d1b72df6"
+        },
+        "detect_conf": 0.1,
+        "detect_high": 0.36
+      }
     },
     "v3": {
       "parent": "v2",

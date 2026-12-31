@@ -13,7 +13,7 @@ import signal
 import subprocess
 import sys
 
-from versioning import (WEB, OUTPUT, REGISTRY, ROUTES, DATA_ROUTES, INPUT_ROUTES, BASE_ROUTES, accept, digest,
+from versioning import (WEB, OUTPUT, REGISTRY, ROUTES, DATA_ROUTES, INPUT_ROUTES, INFERENCE_ROUTES, V4_ROUTES, accept, digest,
                         history, initial_weights, plan, read, snapshot, verify, write)
 
 
@@ -84,7 +84,7 @@ def fit(run, stage, source, config, common, dataset, checkpoint=None):
     model = YOLO(weights)
     new_only = run.name.startswith("new_")
     with (dataset / "manifest.csv").open(newline="") as f:
-        expected = {Path(r["source"]).name for r in csv.DictReader(f)
+        expected = {r.get("input_name", Path(r["source"]).name) for r in csv.DictReader(f)
                     if r["split"] == "train" and (not new_only or r["cohort"] == "new")}
     if checkpoint and (model.ckpt.get("optimizer") is None or model.ckpt["epoch"] < 0):
         raise ValueError("Resume requires an unstripped checkpoint with optimizer state")
@@ -155,6 +155,10 @@ def check_data(run, spec):
     verify(run / "manifest.csv", spec["manifest_sha256"])
     if spec.get("input_comparison") and read(dataset / "summary.json").get("input_comparison") != spec["input_comparison"]:
         raise ValueError("子码流对照参数与快照不符")
+    if spec.get("inference_input"):
+        policy = spec["inference_input"]
+        if policy != read(dataset / "summary.json").get("inference_input") or policy["long_side"] != spec["common"]["imgsz"]:
+            raise ValueError("推理降采样参数与快照或训练画布不符")
     splits = ("train", "val", "test")
     expected = dict(path=str(dataset), names={0: "person"}, **{s: f"images/{s}" for s in splits})
     if yaml.safe_load((dataset / "dataset.yaml").read_text()) != expected:
@@ -246,7 +250,7 @@ def main():
     parser.add_argument("action", nargs="?", choices=("plan", "verify", "start", "resume", "accept"), default="plan")
     parser.add_argument("version", nargs="?", help="明确版本号，如 v2")
     parser.add_argument("--checkpoint", type=Path, help="resume 时指定同一阶段的完整断点")
-    parser.add_argument("--candidate", choices=[*ROUTES, *DATA_ROUTES, *INPUT_ROUTES, *BASE_ROUTES],
+    parser.add_argument("--candidate", choices=[*ROUTES, *DATA_ROUTES, *INPUT_ROUTES, *INFERENCE_ROUTES, *V4_ROUTES],
                         help="accept 时选择下一代训练起点，不部署")
     args = parser.parse_args()
     if args.action != "plan" and not args.version:
@@ -304,7 +308,7 @@ def main():
         try:
             prepare(WEB / spec["source"], WEB / spec["dataset"], spec["common"]["seed"],
                     previous, version=spec["version"], compare_data=bool(spec["new_only_routes"]),
-                    input_comparison=spec.get("input_comparison"))
+                    input_comparison=spec.get("input_comparison"), inference_input=spec.get("inference_input"))
         except BaseException:
             if not any(run.iterdir()):
                 run.rmdir()

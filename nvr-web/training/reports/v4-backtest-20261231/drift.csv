@@ -1,0 +1,8 @@
+model,matched,shape_mismatch,max_abs_diff
+v3-A,2584,0,0.0
+base_full,2472,0,0.0
+v3c_two_stage,2266,0,0.0
+v3a_full,2451,0,0.0
+v3a_two_stage,2446,0,0.0
+v3c_full,2451,0,0.0
+base_two_stage,2344,0,0.0

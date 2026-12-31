@@ -151,7 +151,11 @@ python nvr-web/native_detector.py     # 监听 17321,接收容器转发的帧
 | `motion/` | 帧差有运动但轨迹未覆盖 | **漏检候选**(模型没看见但有动静), 无预标注, 必须人工补标 |
 | `neg/` | 无轨迹无运动时低频抽帧 | 背景负样本, 人工确认为空后使用 |
 
-样本落在宿主机 `nvr-web/dataset/`(已 gitignore, 不入镜像)。**采集依赖通道在拉流**:
+样本保存在宿主机 `nvr-web/dataset-capture/`。**`dataset-pending/` 只放待打标、待复核的样本**，包括还未确认的空场图。每批完成复核后移出，已纳入版本的原件按[版本归档规则](nvr-web/training/README.md#每版独立数据集)保存。采集来源只表示触发条件，尤其要检查 `neg/` 中是否有静止或被货架遮挡的人。
+
+当前 CH02、CH06 在北京时间 09:00–17:00 采集，CH05、CH09 在 03:00–09:00 采集，这四路优先使用高清帧。低人流的 CH01、CH03、CH04、CH07、CH14 全天用子码流采集，保留空场、运动和有轨迹的画面。
+
+**采集依赖通道在拉流**
 无人值守采集请配合 `ALWAYS_ON=1`(否则无人观看时拉流自动停止, 采样随之暂停)。
 缩略图差异去重 +
 每通道 300 张(pos+motion 合计, `SAMPLE_MAX_PER_CHANNEL`)封顶, neg 每通道 30 张,
@@ -159,7 +163,11 @@ python nvr-web/native_detector.py     # 监听 17321,接收容器转发的帧
 
 ## 俯视人体检测微调
 
-[训练标准](nvr-web/training/README.md)与[模型版本登记表](nvr-web/training/versions.json)记录 YOLO26s 基座及历次微调。当前部署 v3-A，保留 v3-C 对照权重。实时流采用[高清 640 与按需 E2 复检](nvr-web/HD_E2.md)，详见[分批上线与实测结果](nvr-web/training/reports/hd-e2-demand-20261231/README.md)。每版在 `training-output/vN/dataset/` 独立归档[图片、原始 JSON、YOLO 标签及划分清单](nvr-web/training/README.md#每版独立数据集)，同版候选共享划分，在验证集上选版。执行 `venv/bin/python nvr-web/training/train.py plan` 可只读查看下一轮配置。另见[模型部署](nvr-web/models/README.md)和[待标图片预打标](nvr-web/training/README.md#待标图片预打标)。
+[训练标准](nvr-web/training/README.md)与[模型版本登记表](nvr-web/training/versions.json)记录 YOLO26s 基座及历次微调。当前部署 v3-A（基座全量微调），保留 v3-C 的权重和 v2-E 的回滚权重。实时流采用[高清 640 与按需 E2 复检](nvr-web/HD_E2.md)，详见[分批上线与实测结果](nvr-web/training/reports/hd-e2-demand-20261231/README.md)。v3 的[三组对照](nvr-web/training/README.md#v3-推理降采样与三组微调)合并历史训练集和本批已标注的 pending，高清图按原生推理流程降采样。从原始 YOLO26s 分别执行全量与两阶段微调，另从 v2-E 执行全量微调。每版在 `training-output/vN/dataset/` 独立归档[图片、原始 JSON、YOLO 标签及划分清单](nvr-web/training/README.md#每版独立数据集)，同版候选共享划分，在验证集上选版。执行 `venv/bin/python nvr-web/training/train.py plan` 可只读查看下一轮配置。另见[模型部署](nvr-web/models/README.md)和[待标图片预打标](nvr-web/training/README.md#待标图片预打标)。
+
+## 帽子佩戴识别（方案设计）
+
+[方案 C · 单人图像分类](nvr-web/training/hat-classification.md)复用人体框和追踪 ID，只需给每个人标注佩戴状态。首轮计划对比完整人体和头肩两种裁剪方式。看不清时输出“未知”，不触发未戴帽告警。尚未接入实时监控。
 
 ## 工具脚本
 

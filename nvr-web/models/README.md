@@ -2,7 +2,7 @@
 
 以[版本登记表](../training/versions.json)为准。原始 YOLO26s 为 `base`，保留的旧文件名中 `r1` 代表 `v1`。以后每次微调按[双路线训练标准](../training/README.md)选定一份 PT，发布名使用 `yolo26s_person_vN_640`。导出和回放时将示例中的运行目录、权重名及 `--version` 替换为对应版本。回放脚本按登记表读取[对应版本的测试集](../training/README.md#每版独立数据集)，省略版本时默认使用已部署版本。训练登记与线上发布分开，完成切换、验证及回滚检查后再更新 `deployed`。
 
-当前部署 v3-A，见[实时配置与回退](../HD_E2.md)及[版本登记](../training/versions.json)。使用原始 YOLO26s 在合并后的 2,539 张训练图上全量微调，取第 15 轮最佳权重。保留 [v3-C 第 17 轮权重](yolo26s_person_v3c_640.pt)和原始训练断点。两份 PT 分别与训练原件核对了全部 708 项参数和缓冲区。
+当前部署 [v3-A](../training/README.md#v3-推理降采样与三组微调)。使用原始 YOLO26s 在合并后的 2,539 张训练图上全量微调，取第 15 轮最佳权重。保留 [v3-C 第 17 轮权重](yolo26s_person_v3c_640.pt)和原始训练断点。两份 PT 分别与训练原件核对了全部 708 项参数和缓冲区。v2-E 可直接回滚。
 
 | 用途 | 文件 | 输入与输出 |
 | --- | --- | --- |
@@ -20,16 +20,20 @@
 
 [上线后 30 秒抽查](../training-output/v3/export/live_final.json)覆盖 15 路有视频的通道，合计每秒收到 29.96 条检测消息、29.02 条姿态消息，检测消息延迟中位数 27 ms、P95 为 69 ms。CH08 在[切换前](../training-output/v3/export/before.json)和切换后均无视频。详见[发布记录](../training-output/v3/export/deployment.json)。
 
-### v2-C 历史回放
+### v2-E 历史回放
 
-在 v2 的 287 张测试图上以 IoU 0.50、置信度 0.40 回放，结果如下。实际检测保留 0.10 的候选门槛，跟踪和姿态融合另行处理。
+在 v2 的 287 张测试图上使用服务解码函数回放，匹配 IoU 为 0.50，置信度为 0.36。线上通过 `DETECT_HIGH=0.36` 设置新建轨迹门槛，保留 `DETECT_CONF=0.10` 接收低分候选。单帧指标未包含追踪及姿态融合。
 
 | 后端 | 精确率 | 召回率 | 空景误报 | 单帧中位耗时 |
 | --- | ---: | ---: | ---: | ---: |
-| [CoreML](../training-output/v2/export/mlpackage.json) | 94.62% | 91.56% | 3/114 | 3.99 ms |
-| [ONNX](../training-output/v2/export/onnx.json) | 95.73% | 93.44% | 2/114 | 48.24 ms |
+| [CoreML](../training-output/v2-base/export/mlpackage.json) | 95.42% | 91.25% | 0/114 | 4.64 ms |
+| [ONNX](../training-output/v2-base/export/onnx.json) | 96.15% | 93.65% | 0/114 | 56.72 ms |
 
-[上线抽查](../training-output/v2/export/live_check.json)持续 30 秒，11 路配置检测的通道均收到实时检测消息，CH02、CH06 收到姿态消息。合计约 22.03 条检测消息/秒和 3.93 条姿态消息/秒。CH08 未配置检测，抽查时拉流无数据。详见[部署记录](../training-output/v2/export/deployment.json)。
+[上线后稳定运行抽查](../training-output/v2-base/export/live_steady.json)持续 30 秒，15 路有视频的通道均收到检测和姿态消息，合计每秒 29.93 条检测消息、29.83 条姿态消息。CH08 在[切换前](../training-output/v2-base/export/before.json)和切换后均无视频数据。详见[部署记录](../training-output/v2-base/export/deployment.json)。
+
+### v2-C 历史回放
+
+同一批测试图在 0.40 下的 [CoreML](../training-output/v2/export/mlpackage.json) 精确率为 94.62%，召回率为 91.56%，空景误报 3/114。[ONNX](../training-output/v2/export/onnx.json) 精确率为 95.73%，召回率为 93.44%，空景误报 2/114。
 
 ### v1 历史回放
 
@@ -73,6 +77,8 @@ mv -n yolo26n-pose.onnx yolo26n-pose_416.onnx
 
 ## 服务切换与检查
 
+高清 640 与按需 E2 的切换顺序、名单配置和回退方式见[部署说明](../HD_E2.md)。
+
 - Mac 由 `~/Library/LaunchAgents/com.nvr.detector.plist` 托管 [run_native_detector.sh](../run_native_detector.sh)。脚本默认加载上表的 CoreML 包，保留 `DETECT_INPUT=640`、`POSE_INPUT=416`、`DETECT_CONF=0.10`。同一时间仅允许一个进程监听 17321。已有 launchd 服务时不要另行手动启动脚本。
 - 容器在 `.env` 中设置 `DETECT_MODEL=/app/models/yolo26s_person_v3_640.onnx`、`DETECT_INPUT=640`、`DETECT_CONF=0.10`、`DETECT_HIGH=0.36`、`DETECT_NATIVE_HOST=host.docker.internal` 和 `DETECT_NATIVE_PORT=17321`。原生连接断开时由 ONNX 接管。容器启动时也需要能读取 ONNX。[Dockerfile](../Dockerfile) 将模型复制进镜像，更新 ONNX 后需重新构建镜像并创建容器。
 - [native_detector.py](../native_detector.py) 同时支持新端到端输出和旧 Apple NMS 的归一化中心点与宽高输出。回滚时保留已修复的坐标转换与空框处理。
@@ -88,6 +94,28 @@ docker inspect --format '{{.State.Health.Status}}' nvr-web
 ```
 
 待服务重连后检查两个模型文件名、唯一监听进程、容器健康状态和各通道实时框。单看容器健康状态无法判断是否已接入原生检测。
+
+## 回滚到 v2-E
+
+将 `run_native_detector.sh` 和 `native_detector.py` 的默认模型改为 `yolo26s_person_v2e_640.mlpackage`，将 `.env` 中的 `DETECT_MODEL` 改为 `/app/models/yolo26s_person_v2e_640.onnx`。检测阈值不变。
+
+```bash
+launchctl kickstart -k "gui/$(id -u)/com.nvr.detector"
+docker compose up -d --build --no-deps --force-recreate nvr-web
+```
+
+核对两个后端的模型名、健康状态和各通道消息后，将登记表中的 `deployed` 改为 `v2`。恢复 v3-A 时使用上表文件并按[部署说明](../HD_E2.md)重新构建，验证后将 `deployed` 改回 `v3`。
+
+## 回滚到 v2-C
+
+将 `run_native_detector.sh` 和 `native_detector.py` 的默认模型恢复为 `yolo26s_person_v2_640.mlpackage`。在 `.env` 中设置 `DETECT_MODEL=/app/models/yolo26s_person_v2_640.onnx` 和 `DETECT_HIGH=0.40`。重新构建镜像以保留当前追踪算法。
+
+```bash
+launchctl kickstart -k "gui/$(id -u)/com.nvr.detector"
+docker compose up -d --build --no-deps --force-recreate nvr-web
+```
+
+核验后将登记表中 v2 的 `deployment` 移至历史记录，并将 `deployed_onnx_sha256` 恢复成 v2-C 的 ONNX 摘要。恢复 v3-A 时使用上表模型和 0.36 新建门槛，按[部署说明](../HD_E2.md)重新构建。
 
 ## 回滚到 v1
 

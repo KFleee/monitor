@@ -26,6 +26,10 @@ nvr-web/models/*
 !nvr-web/models/yolo26s_person_v2_640.onnx
 !nvr-web/models/yolo26s_person_v2_640.mlpackage/
 !nvr-web/models/yolo26s_person_v2_640.mlpackage/**
+!nvr-web/models/yolo26s_person_v2e_640.pt
+!nvr-web/models/yolo26s_person_v2e_640.onnx
+!nvr-web/models/yolo26s_person_v2e_640.mlpackage/
+!nvr-web/models/yolo26s_person_v2e_640.mlpackage/**
 !nvr-web/models/yolo26s_person_v3_640.pt
 !nvr-web/models/yolo26s_person_v3_640.onnx
 !nvr-web/models/yolo26s_person_v3_640.mlpackage/

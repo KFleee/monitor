@@ -2,19 +2,24 @@
 
 每轮微调分配一个递增版本号。同一版本的各个候选、训练阶段、各轮断点和不同推理格式共用这个版本号。版本登记表为 [versions.json](versions.json)，训练参数与版本校验见 [versioning.py](versioning.py)。
 
+帽子佩戴识别采用独立的图像分类流程。复用人体框时，按[方案 C 的标注与对照实验设计](hat-classification.md)准备数据，保留原有 `person` 标注和人体检测版本谱系。
+
 ## 版本谱系
 
 | 版本 | 父版本 | 训练权重 | 状态 |
 | --- | --- | --- | --- |
 | `base` | 无 | [原始 YOLO26s](../models/yolo26s.pt) | 预训练基座，保留原件 |
 | `v1` | `base` | [第一次微调的发布权重](../models/yolo26s_person_r1_640.pt) | 保留回滚，首轮只跑过两阶段 |
-| `v2` | `v1` | [v2-C 发布权重](../models/yolo26s_person_v2_640.pt) | 当前部署，合并全量微调，第 47 轮最佳 |
+| `v2` | `v1` | [v2-C 发布权重](../models/yolo26s_person_v2_640.pt) | 保留回滚，第 47 轮最佳 |
+| `v2-E` | `base` | [v2-E 发布权重](../models/yolo26s_person_v2e_640.pt) | 保留回滚，沿用 v2 的完整数据划分，第 50 轮最佳 |
+| `v3-A` | `base` | [v3-A 发布权重](../models/yolo26s_person_v3_640.pt) | 当前部署，第 15 轮最佳 |
+| `v3-C` | `v2-E` | [v3-C 保留权重](../models/yolo26s_person_v3c_640.pt) | 保留对照，第 17 轮最佳 |
 
 `r1` 是 v1 已有的文件名。现有 CoreML、ONNX 和 PT 文件保持原名。v1 发布 PT 与第一轮第二阶段最佳 PT 的模型参数和缓冲区相同，清理元数据后文件摘要不同。首轮容器导出的 ONNX 与 v1 仓库发布副本计算图一致。登记表分别记录了对应的 SHA-256。旧的 YOLO26n 是历史对照模型，姿态估计有独立的权重。
 
-从 v2 起，`training-output/vN/` 保存这一版的训练记录。开始后即占用该目录，中断恢复沿用原版本。训练完成后人工确认一个候选作为这一代的训练权重，再从它开始下一代。v3 保留 v2-C 作为父版本基线，并增加从原始 YOLO26s 起训的对照。若选中基座组，版本登记用 `initialized_from` 记录实际起训权重。各候选从起始权重加载模型参数，并建立本次实验的优化器、学习率计划和早停计数。
+从 v2 起，`training-output/vN/` 保存这一版的训练记录。开始后即占用该目录，中断恢复沿用原版本。训练完成后人工确认一个候选作为这一代的训练权重，再从它开始下一代。v3 使用 v2-E 作为基线和继续训练的起点，另有两组从原始基座独立起训。版本登记用 `initialized_from` 记录实际起训权重。各候选从起始权重加载模型参数，并建立本次实验的优化器、学习率计划和早停计数。
 
-登记表中的 `deployed` 单独指向当前线上版。登记新权重不改线上服务。若所有候选都落后于父模型，报告会标明这一点，先保留线上版并复核数据。候选并列时不指定胜者。未经确认不切换训练起点或部署版本。
+登记表中的 `deployed` 指向线上版本号。该版本的 `deployment` 记录实际发布的候选、权重、阈值与导出摘要。`selected` 和 `weights` 保留下一轮训练起点。登记新权重不改线上服务。若所有候选都落后于父模型，报告会标明这一点，先保留线上版并复核数据。候选并列时不指定胜者。未经确认不切换训练起点或部署版本。
 
 ## 每版独立数据集
 
@@ -22,13 +27,16 @@
 
 | 快照内容 | 用途 |
 | --- | --- |
-| `images/{train,val,test}/` | 实际使用的原图副本 |
+| `images/{train,val,test}/` | 实际模型输入图，v3 高清图的原件另存于 `originals/` |
 | `annotations/{train,val,test}/` | 与原图同名的 X-AnyLabeling JSON 原文 |
 | `labels/{train,val,test}/` | 从本次复核结果转换的 YOLO TXT，含空标签 |
 | `manifest.csv` | 记录来源、通道、划分及图片、JSON、TXT 的 SHA-256 |
 | `summary.json`、`dataset.yaml` | 版本、各通道统计、新增及继承数量、排除原因与训练路径 |
+| `reviewed-originals/{pos,motion,neg}/`、`reviewed-originals/archive.csv` | 从 v3 开始保存已复核批次的原件及去重对应关系，独立于模型输入和评估划分 |
 
-`dataset-labeled` 是累计标注工作区，允许补标和修订。只纳入已复核的图片，不读取 `dataset-pending` 或采集 TXT。快照使用独立文件，修订只会进入以后新建的版本。训练前将新审核样本纳入累计标注集，已从工作区移走的历史图片不会自动补回。
+`dataset-pending/` 只保留待打标、待复核样本，空场也要复核。每批复核完成后移出，尚未入版的放入 `dataset-labeled/`。直接从 pending 冻结导入的批次，在版本快照通过校验后按导入清单归档到对应版本的 `reviewed-originals/`。逐项核对相对路径和图片、JSON 摘要，连同同名采集 TXT 和去重未选用的原件一起移动。保留新批次及内容有变动的文件，归档后重新核验快照及剩余待标样本。
+
+`dataset-labeled` 是累计标注工作区，允许补标和修订。默认只纳入已复核的图片。v3 改用下文的冻结导入目录。所有版本均忽略采集 TXT。快照使用独立文件，修订只会进入以后新建的版本。训练前将新审核样本纳入累计标注集，已从工作区移走的历史图片不会自动补回。
 
 脚本按图片内容摘要沿用历史训练、验证和测试归属，改名、修订 JSON 不改变同一图片的用途。默认对新增图片按通道及正负例分层划分，v3 采用下文固定的跨时段划分。目标比例为 70% / 15% / 15%。生成后拒绝覆盖。在每路训练开始前、最终评估前及登记前核验快照。目录、清单或样本不符时停止。
 
@@ -38,7 +46,7 @@
 
 已选定 `combined_full`（v2-C）。统一复测的验证集 mAP50–95 为 48.70%，测试集为 49.16%。发布 PT 与[第 47 轮权重](../training-output/v2/combined_full/unfrozen/weights/best.pt)的模型参数和缓冲区逐项相同。原件、发布文件及数据清单的摘要已登记。
 
-v2-A、B、D 的权重与断点已清理，无法直接恢复这些分支。保留[四组对比报告](../training-output/v2/comparison.md)、各轮指标、损失曲线和完整数据快照。复测 v2-C 的发布模型可使用[部署回放](../models/README.md)，无需重新运行四组评估。
+v2-A、B、D 的权重与断点已清理，无法直接恢复这些分支。保留[四组对比报告](../training-output/v2/comparison.md)、各轮指标、损失曲线和完整数据快照。复测 v2-C 时将[部署回放](../models/README.md)的模型名改为 `yolo26s_person_v2_640`，无需重新运行四组评估。
 
 本版 [训练计划](../training-output/v2/plan.json) 使用两份训练清单。每份清单分别跑全量和两阶段。登记表的 `compare_training_sets` 仅对 v2 启用此对照。各候选从同一份 v1 权重独立开始，顺序如下。
 
@@ -55,38 +63,59 @@ v2-A、B、D 的权重与断点已清理，无法直接恢复这些分支。保�
 - 对照报告分别列出训练数据变化、微调方式变化带来的指标差值，并单列历史样本、新增样本、各通道和 neg 确认空景。合并组每轮更新步数更多，结论适用于当前轮数预算。图像按帧划分，同一视频相邻帧的场景可能相似。
 - [输出目录](../training-output/v2/) 下各候选的 `status.json` 和 `loss.png` 随训练更新。每个阶段独立保存断点。四组完成后自动写入 `val_metrics.md`、`comparison.json` 和 `test_metrics.md`。仅比较检测结果，追踪抖动和延迟需另做视频验证。
 
+## v2 基座对照与上线
+
+[基座对照](../training-output/v2-base/report.md)沿用冻结的 v2 快照。V2-E 全量微调 55 轮，测试 mAP50–95 为 50.19%。V2-F 先冻结 15 轮再解冻 40 轮，测试 mAP50–95 为 48.66%。已发布 V2-E，详见[线上回放与回滚](../models/README.md)。
+
 [V2-C 高清泛化测试](reports/v2-hd-20261225/README.md)记录了不同推理尺寸的精确率、召回率、mAP 和预标注对结果的影响。
 
-## v3 高清原图与子码流模拟对照
+## v3 推理降采样与三组微调
 
-v3 处于准备阶段。六个候选共用同一份训练、验证和测试快照。A–D 从 [v2-C 发布 PT](../models/yolo26s_person_v2_640.pt) 起训，E、F 从 [原始 YOLO26s](../models/yolo26s.pt) 起训。训练画布为 640×640，MPS、FP32、batch 4、seed 42。两种训练方式沿用下文轮数、学习率、早停及断点设置。详见[本次计划](../training-output/v3-prep/plan.json)。
+[实际计划](../training-output/v3/plan.json)按下表顺序执行。三组共用 640×640 输入、MPS、FP32、batch 4、seed 42 和同一份快照。[统一复测](../training-output/v3/comparison.md)中 C 的验证集 mAP50–95 最高（65.16%）。2026 年 12 月 30 日按人工选择部署 A（验证 64.71%，测试 59.65%），保留 C 及原始断点。A 训练 25 轮，B 训练 15 + 22 轮，C 训练 27 轮。[上线回放和回滚](../models/README.md)记录了实际部署结果。
 
-| 候选 | 目录名 | 起始权重 | 高清图如何进入训练 | 微调方式 |
-| --- | --- | --- | --- | --- |
-| A | `original_full` | v2-C | 原比例 | 全量 |
-| B | `original_two_stage` | v2-C | 原比例 | 冻结 0–9 后全量解冻 |
-| C | `mixed_full` | v2-C | 原比例与模拟子码流随机混合 | 全量 |
-| D | `mixed_two_stage` | v2-C | 原比例与模拟子码流随机混合 | 冻结 0–9 后全量解冻 |
-| E | `base_full` | 原始 YOLO26s | 原比例 | 全量 |
-| F | `base_two_stage` | 原始 YOLO26s | 原比例 | 冻结 0–9 后全量解冻 |
+| 候选 | 初始权重 | 训练方式 |
+| --- | --- | --- |
+| `base_full` | 原始 YOLO26s | 全量，最多 55 轮 |
+| `base_two_stage` | 原始 YOLO26s | 冻结模块 0–9 训练 15 轮，从本组第一阶段最佳权重解冻，最多再训练 40 轮 |
+| `deployed_full` | v2-E 发布 PT | 全量，最多 55 轮，重建优化器和学习率计划 |
 
-E 与 A、F 与 B 分别对照起始权重。E 从首轮解冻全部层，最多 55 轮。F 先训练 15 轮，第二阶段从 F 自己的第一阶段 `best.pt` 起训，最多再训 40 轮。六组共同参加验证集选版，未经本轮训练的 v2-C 同场复测作为基线。
+### 数据来源与划分
 
-**训练输入**　所有候选都保留 v2 历史训练图及本批新增训练图。C、D 仅在训练加载器内对 1920×1080 高清图按文件名、种子和全局轮次抽样。50% 保留原比例，50% 将长边缩放后的 640×360 内容拉伸至 640×480，模拟等视野的 4:3 子码流。模拟分支独立以 30% 概率轻微模糊、50% 概率使用质量 65–90 的 JPEG 压缩。这是本轮对照的初始设定，压缩仅近似模拟视频退化。归一化框随画面同步变换。随后两组照常执行相同的基础增强及补边。没有额外复制训练样本，不对已有 4:3 帧做子码流模拟。实现见 [substream.py](substream.py)。
+[导入脚本](import_v3.py)读取已冻结的 v2 快照，并核对 v1 的继承关系。直接使用 845 张 v1 训练图及 484 张 v2 新增训练图。历史验证、测试各 287 张留在原版本供回归检查，均不进入 v3 训练和选版。
 
-**采样与划分**　仅覆盖当前采集的 CH02、CH05、CH06、CH09。[划分清单](../training-output/v3-prep/split.csv)按图片 SHA-256 固定，仅在复核通过且进入 `dataset-labeled` 后才会计入训练快照。清单与原始数据一起备份，对应摘要在 [versions.json](versions.json)。同一内容在候选与各阶段间沿用相同归属。重复标注一致时合并，人工框冲突时停止并列出文件。未复核、待确认或本轮清单以外的新增文件会列入排除记录。不要把模拟图写回待标区。
+本批已确认完成标注的 pending 共 1,692 份，按图片 SHA-256 保留 1,626 张。65 组重复图中有 62 组的标注不同，取最后保存的整份 JSON。另有 3 份 checked=false 和 2 份带待确认框的 JSON，按本批确认保留现有标注，例外限定到文件名和 JSON 摘要。全部 1,692 对原图和 JSON、617 份采集 TXT 已从 pending 移至 [v3 原件归档](../training-output/v3/dataset/reviewed-originals/)，内容未改动。[归档清单](../training-output/v3/dataset/reviewed-originals/archive.csv)的 `selected` 列指向实际入选的原图。另见[导入记录](../training-output/v3-import/pending.csv)和[审核标记明细](../training-output/v3-import/audit.json)。
 
-| 通道 | 原待标去重 | 补充高清训练 | 真实验证 | 真实测试 | 合计 |
+[实际划分](../training-output/v3-import/split.csv)沿用原计划中的 12 月 23 日验证图和 24 日 16 时前测试图，均为真实 640×480 子码流。原计划的 17 张训练图已移出 pending，本次新增 260 张训练图均在留出时段外。三个候选的训练、验证、测试划分完全相同。
+
+| 集合 | 历史图 | 新图 | 图片合计 | 人体框 | 空景 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| CH02 | 292 | 0 | 63 | 63 | 418 |
-| CH05 | 395 | 0 | 85 | 85 | 565 |
-| CH06 | 94 | 46 | 30 | 30 | 200 |
-| CH09 | 92 | 48 | 30 | 30 | 200 |
-| 合计 | 873 | 94 | 208 | 208 | 1,383 |
+| 训练 | 1,329 | 1,210 | 2,539 | 12,193 | 553 |
+| 验证 | 0 | 208 | 208 | 1,262 | 3 |
+| 测试 | 0 | 208 | 208 | 1,376 | 8 |
 
-按每通道约 70% / 15% / 15% 规划新增样本，较少的两个通道补到验证、测试各 30 张。分时段、按采集来源抽样，来源名称不作为正负真值。验证用 12 月 23 日，测试用 12 月 24 日 16 时前，新增训练用 12 月 24 日 17 时后和 25 日。同一通道跨划分最短间隔超过 110 分钟。所有验证和测试图片均为真实 640×480 子码流，不开训练增强。
+验证和测试空景数量少，解读误报率时应同时看误报张数。
 
-若全部通过复核，训练为 1,329 张历史训练图加 967 张新增图，共 2,296 张。v2 原验证、测试各 287 张独立保存在原版本供回归检查，不混入本轮选版或训练。按同一批真实子码流的验证 mAP50–95 选版，另报 AP75、漏检和空景误报。锁定候选后再对照测试结果。每轮测试损失仅作观察。由于留出集变化，须在 v3 同一批图上重测 v2-C 作为基线。
+### 高清降采样
+
+[数据准备](prepare_dataset.py)按 [NativeLink.send](../detector.py) 的长边限制和 OpenCV `INTER_AREA`，将全部 765 张 1920×1080 原图直接等比缩至 640×360，用无损 PNG 保存。另有 100 张已缩至 640×360 的图、345 张 640×480 的训练图及历史 416×312 图，均沿用输入文件。保留原始归一化框。标准补边与 [原生检测](../native_detector.py) 一致，640×360 的上下各填充 140 行灰色 114。训练仍有常规增强，关闭旧计划的 4∶3 拉伸、模拟模糊及 JPEG 重压缩。
+
+[清单](../training-output/v3/dataset/manifest.csv)中 `source` 与 `image_sha256` 对应原图，`input_name` 与 `input_sha256` 对应实际加载的文件。原始 JSON 保留原图坐标。已[逐张核验](../training-output/v3/input_check.json)全部高清图的降采样像素、无增强补边及 5,845 个框的坐标。训练快照 SHA-256 为 `5808e83c3b822b789aa35e4ba9ab466fe818c436e595cff3f4ca13811b0125dd`。
+
+## v4 六组微调
+
+[训练计划](../training-output/v4/plan.json)采用三个独立起点，每个起点跑全量和两阶段微调。按表格顺序逐行运行，左侧全量先于右侧两阶段。v3-A 同时作为未微调的对照，六组训练结束后统一评估，不自动切换线上服务。
+
+| 起点 | 全量 | 两阶段 |
+| --- | --- | --- |
+| v3-A | v4-A · `v3a_full` | v4-B · `v3a_two_stage` |
+| v3-C | v4-C · `v3c_full` | v4-D · `v3c_two_stage` |
+| YOLO26s 基座 | v4-E · `base_full` | v4-F · `base_two_stage` |
+
+[导入脚本](import_v4.py)使用 v3 快照中的原图和原标注，继承 2,539 张历史训练图。新批次经复核共 144 张，含 119 张有人图、25 张空场图、418 个人体框，全部加入训练。原件已按[归档清单](../training-output/v4/dataset/reviewed-originals/archive.csv)移出 pending。CH01 的一个框下缘超出画面约 0.33 像素，转换时已裁剪，原始 JSON 未改动。
+
+[数据集](../training-output/v4/dataset/summary.json)共 3,099 张，训练 2,683 张，验证和测试各 208 张。[像素核验](../training-output/v4/input_check.json)覆盖 841 张高清图及 6,064 个框。沿用 v3 的 CH02、CH05、CH06、CH09 真实子码流留出集，v1、v2 的历史留出图不参与训练。本批 CH01、CH03、CH04、CH07、CH14 只出现在训练集，不能从这次对照推断这些通道的误报率变化。
+
+查看[当前阶段](../training-output/v4/status.json)和[训练日志](../training-output/v4-job/train.log)。各候选目录内的 `status.json` 记录轮次。若训练中断，确认原进程已退出后，可在项目根目录执行 `caffeinate -i venv/bin/python -B -u nvr-web/training/train.py resume v4`，继续使用已核验的快照和断点。
 
 ## 每版双路线对照
 
@@ -116,10 +145,11 @@ venv/bin/python nvr-web/training/train.py plan
 venv/bin/python nvr-web/training/train.py verify v2
 ```
 
-以下命令仅供以后明确开始新一轮时使用。开始、恢复与选定候选是三个独立操作。
+v3 已完成，见[训练日志](../training-output/v3-job/train.log)和[最终状态](../training-output/v3/status.json)。下方记录首次启动方式，已有目录无需重新导入或启动。
 
 ```bash
-# 仅在新数据就绪并确定启动 v3 时执行
+# 仅在原始数据与本批一致且没有导入目录时执行
+venv/bin/python -B nvr-web/training/import_v3.py
 caffeinate -i venv/bin/python -u nvr-web/training/train.py start v3
 ```
 
@@ -129,13 +159,13 @@ caffeinate -i venv/bin/python -u nvr-web/training/train.py resume v3
 
 # 如需退回同阶段完整断点，可改用以下命令
 caffeinate -i venv/bin/python -u nvr-web/training/train.py resume v3 \
-  --checkpoint nvr-web/training-output/v3/mixed_two_stage/stage2/weights/epoch-005.pt
+  --checkpoint nvr-web/training-output/v3/base_two_stage/stage2/weights/epoch-005.pt
 ```
 
 选版示例仅表示用法。实际根据验证结果从本版 plan.json 的 routes 中选定一个候选。登记前核验训练状态、划分清单、评估报告与全部权重摘要，禁止覆盖已登记版本。
 
 ```bash
-venv/bin/python nvr-web/training/train.py accept v3 --candidate mixed_full
+venv/bin/python nvr-web/training/train.py accept v3 --candidate base_full
 ```
 
 | 每版目录内的路径 | 内容 |
