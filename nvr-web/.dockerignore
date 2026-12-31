@@ -14,3 +14,5 @@ dataset-capture/
 training-output/
 ws_test.py
 diag.py
+
+.hd_reader*

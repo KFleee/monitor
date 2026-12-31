@@ -1,22 +1,31 @@
 {
   "model": "YOLO26s",
-  "deployed": "v2",
+  "deployed": "v3",
   "compare_training_sets": [
     "v2"
   ],
-  "compare_base_weights": [
-    "v3"
-  ],
-  "input_comparisons": {
+  "inference_inputs": {
     "v3": {
-      "split_manifest": "training-output/v3-prep/split.csv",
-      "split_sha256": "c414aa053eb1a7f8aeb808e0052ccf37019a6902dc106a1cc4206627ff547b1e",
-      "hd_size": [1920, 1080],
-      "stream_size": [640, 480],
-      "simulate_probability": 0.5,
-      "blur_probability": 0.3,
-      "jpeg_probability": 0.5,
-      "jpeg_quality": [65, 90]
+      "source": "training-output/v3-import/source",
+      "split_manifest": "training-output/v3-import/split.csv",
+      "split_sha256": "bc585bee269bf2c8d596494bc0b9ebdd379c7758ae2e44f3d7ddec68d2ac1334",
+      "hd_size": [
+        1920,
+        1080
+      ],
+      "stream_size": [
+        640,
+        480
+      ],
+      "downsample": "INTER_AREA",
+      "long_side": 640,
+      "confirmed": {
+        "pos/ch06_20261225_090842_199.jpg": "2167c041f2fdd74cfd7285ce3d9f3cc65627be0994aa3167e6a342cb349e2af0",
+        "pos/ch06_20261225_142755_558.jpg": "0802b131c4ddf32d6d26acfc4ccccb770200ed85527c585759bd2e05742b76a9",
+        "pos/ch05_20261225_030042_312.jpg": "419015048e4e6f47179a114a8fc87a8bb93efdc1867b23ed3a35c5aa6bfca848",
+        "pos/ch09_20261225_030746_506.jpg": "d2d9207b32a9dcf905ebcdab3691fd08e5e1f295f21c75da513b465520677618",
+        "motion/ch09_20261223_030231_095.jpg": "3bf0567a761556ddef1b1c39611873662bc4392ebbc63bd6361017e1ed87766a"
+      }
     }
   },
   "versions": {
@@ -105,6 +114,92 @@
         "models/yolo26s_person_v2_640.mlpackage/Manifest.json": "ef9eb66797452d1c92425252a8cbfc171bf63346405b8487e645ce1f77d9cd44"
       },
       "deployed_onnx_sha256": "afb48976687a4738515cb477eb685dae365f55f6973b890a6ef2587d8e950c56"
+    },
+    "v3": {
+      "parent": "v2",
+      "selected": "base_full",
+      "weights": "models/yolo26s_person_v3_640.pt",
+      "sha256": "f76aed47eadbfb776b1fa1056765020218b367e8bbc5b3fd42539a7bafd7d1f7",
+      "run": "training-output/v3",
+      "dataset": "training-output/v3/dataset",
+      "manifest_sha256": "5808e83c3b822b789aa35e4ba9ab466fe818c436e595cff3f4ca13811b0125dd",
+      "val_map50_95": 0.6470732149232462,
+      "test_at_040": {
+        "images": 208,
+        "tp": 1251,
+        "fp": 62,
+        "fn": 125,
+        "empty": 8,
+        "false_alarm_images": 1,
+        "precision": 0.9527798933739527,
+        "recall": 0.909156976744186,
+        "false_alarm_rate": 0.125
+      },
+      "initialized_from": {
+        "version": "base",
+        "weights": "models/yolo26s.pt",
+        "sha256": "646f8bc3fe0a656803d95c294f7852321748cb29d13466a1af8862e2db384a1b"
+      },
+      "trained_best": "training-output/v3/base_full/unfrozen/weights/best.pt",
+      "trained_best_sha256": "e072e49fb4b752921bbf868bcea7260c2a5aec311dcb276298d2c1eca53d2d6a",
+      "exports": {
+        "models/yolo26s_person_v3_640.onnx": "5826589da112ded0e2d9f56f345892b0e84a37efbc09a13a1d7abd6c2299f204",
+        "models/yolo26s_person_v3_640.mlpackage/Data/com.apple.CoreML/model.mlmodel": "1c1e8700a9443183155c6c93fa3cce379248ebc31525bdb2bc340c8350d16b90",
+        "models/yolo26s_person_v3_640.mlpackage/Data/com.apple.CoreML/weights/weight.bin": "50f7cdd8de308eeba1b3949667f96e7849bfea344e52ac998acef612abdfdce4",
+        "models/yolo26s_person_v3_640.mlpackage/Manifest.json": "a8383a59844bb123b34fabb2992adc09e98185e8fa02e85e763ff0d40adc33ae"
+      },
+      "deployed_onnx_sha256": "5826589da112ded0e2d9f56f345892b0e84a37efbc09a13a1d7abd6c2299f204",
+      "stages": [
+        {
+          "stage": "unfrozen",
+          "freeze": 0,
+          "epochs": 25,
+          "best_epoch": 15
+        }
+      ],
+      "deployment": {
+        "name": "v3-A",
+        "candidate": "base_full",
+        "initialized_from": "base",
+        "best_epoch": 15,
+        "detect_conf": 0.1,
+        "detect_high": 0.36,
+        "run": "training-output/v3",
+        "weights": "models/yolo26s_person_v3_640.pt",
+        "sha256": "f76aed47eadbfb776b1fa1056765020218b367e8bbc5b3fd42539a7bafd7d1f7",
+        "trained_best": "training-output/v3/base_full/unfrozen/weights/best.pt",
+        "trained_best_sha256": "e072e49fb4b752921bbf868bcea7260c2a5aec311dcb276298d2c1eca53d2d6a",
+        "exports": {
+          "models/yolo26s_person_v3_640.onnx": "5826589da112ded0e2d9f56f345892b0e84a37efbc09a13a1d7abd6c2299f204",
+          "models/yolo26s_person_v3_640.mlpackage/Data/com.apple.CoreML/model.mlmodel": "1c1e8700a9443183155c6c93fa3cce379248ebc31525bdb2bc340c8350d16b90",
+          "models/yolo26s_person_v3_640.mlpackage/Data/com.apple.CoreML/weights/weight.bin": "50f7cdd8de308eeba1b3949667f96e7849bfea344e52ac998acef612abdfdce4",
+          "models/yolo26s_person_v3_640.mlpackage/Manifest.json": "a8383a59844bb123b34fabb2992adc09e98185e8fa02e85e763ff0d40adc33ae"
+        }
+      },
+      "retained": {
+        "v3-C": {
+          "candidate": "deployed_full",
+          "initialized_from": "v2-E",
+          "best_epoch": 17,
+          "epochs": 27,
+          "weights": "models/yolo26s_person_v3c_640.pt",
+          "sha256": "b70ebc87996bc90c04f9152a6bd8fe1fd644712066c565c913c52051540139e7",
+          "trained_best": "training-output/v3/deployed_full/unfrozen/weights/best.pt",
+          "trained_best_sha256": "98c7b2983ea5b480ef4694d80033cd3b85b6d10219e1ae2ad105c47e143be135",
+          "val_map50_95": 0.651554686980268,
+          "test_at_040": {
+            "images": 208,
+            "tp": 1242,
+            "fp": 68,
+            "fn": 134,
+            "empty": 8,
+            "false_alarm_images": 3,
+            "precision": 0.9480916030534351,
+            "recall": 0.9026162790697675,
+            "false_alarm_rate": 0.375
+          }
+        }
+      }
     }
   }
 }

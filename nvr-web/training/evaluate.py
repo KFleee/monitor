@@ -29,11 +29,16 @@ def load_split(dataset, split):
         for row in csv.DictReader(f):
             if row["split"] != split:
                 continue
-            name = Path(row["source"]).name
+            original = Path(row["source"]).name
+            name = row.get("input_name", original)
             image = dataset / "images" / split / name
             label = dataset / "labels" / split / (image.stem + ".txt")
             raw = label.read_bytes()
-            if sha256(image.read_bytes()).hexdigest() != row["image_sha256"] or (
+            image_hash = row.get("input_sha256", row["image_sha256"])
+            if image_hash != row["image_sha256"]:
+                if sha256((dataset / "originals" / original).read_bytes()).hexdigest() != row["image_sha256"]:
+                    raise ValueError(f"高清原图与清单不匹配 {original}")
+            if sha256(image.read_bytes()).hexdigest() != image_hash or (
                 sha256(raw).hexdigest() != row["label_sha256"]
             ):
                 raise ValueError(f"样本与划分清单不匹配 {name}")

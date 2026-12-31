@@ -2,14 +2,25 @@
 
 以[版本登记表](../training/versions.json)为准。原始 YOLO26s 为 `base`，保留的旧文件名中 `r1` 代表 `v1`。以后每次微调按[双路线训练标准](../training/README.md)选定一份 PT，发布名使用 `yolo26s_person_vN_640`。导出和回放时将示例中的运行目录、权重名及 `--version` 替换为对应版本。回放脚本按登记表读取[对应版本的测试集](../training/README.md#每版独立数据集)，省略版本时默认使用已部署版本。训练登记与线上发布分开，完成切换、验证及回滚检查后再更新 `deployed`。
 
-当前部署 [v2-C](../training/README.md#v2-四组对照)，采用 v1 与新增数据合并训练的第 47 轮最佳权重。检测类别为 `0 = person`。发布 PT 仅移除本机训练元数据，708 项模型参数和缓冲区均与最佳权重一致，作为 v3 的微调起点。
+当前部署 v3-A，见[实时配置与回退](../HD_E2.md)及[版本登记](../training/versions.json)。使用原始 YOLO26s 在合并后的 2,539 张训练图上全量微调，取第 15 轮最佳权重。保留 [v3-C 第 17 轮权重](yolo26s_person_v3c_640.pt)和原始训练断点。两份 PT 分别与训练原件核对了全部 708 项参数和缓冲区。
 
 | 用途 | 文件 | 输入与输出 |
 | --- | --- | --- |
-| PyTorch 推理与后续微调 | `yolo26s_person_v2_640.pt` | 640 × 640，单类人体检测 |
-| Mac 主检测 | `yolo26s_person_v2_640.mlpackage` | 640 × 640，FP16，端到端输出 `[1,300,6]`，每行是像素坐标 xyxy、分数和类别 |
-| 容器 CPU 回退 | `yolo26s_person_v2_640.onnx` | 640 × 640，输出 `[1,5,8400]`，由 [detector.py](../detector.py) 解码中心点、宽高和分数并执行 NMS |
+| PyTorch 推理与后续微调 | `yolo26s_person_v3_640.pt` | 640 × 640，单类人体检测 |
+| Mac 主检测 | `yolo26s_person_v3_640.mlpackage` | 640 × 640，FP16，端到端输出 `[1,300,6]`，每行是像素坐标 xyxy、分数和类别 |
+| 容器 CPU 回退 | `yolo26s_person_v3_640.onnx` | 640 × 640，输出 `[1,5,8400]`，由 [detector.py](../detector.py) 解码中心点、宽高和分数并执行 NMS |
 | Mac 姿态估计 | `yolo26n-pose_416.onnx`（另行导出） | 维持 416 × 416，独立于人体检测 |
+
+在 v3 的 208 张测试图上回放，按 IoU ≥ 0.50、置信度 0.36 统计。保留候选阈值 0.10、新建轨迹阈值 0.36 和原有姿态、追踪配置。下表为单帧指标，测试集仅含 8 张空景。
+
+| 后端 | 精确率 | 召回率 | 空景误报 | 单帧中位耗时 |
+| --- | ---: | ---: | ---: | ---: |
+| [CoreML](../training-output/v3/export/mlpackage.json) | 94.23% | 90.19% | 3/8 | 4.57 ms |
+| [ONNX](../training-output/v3/export/onnx.json) | 94.69% | 92.08% | 2/8 | 54.96 ms |
+
+[上线后 30 秒抽查](../training-output/v3/export/live_final.json)覆盖 15 路有视频的通道，合计每秒收到 29.96 条检测消息、29.02 条姿态消息，检测消息延迟中位数 27 ms、P95 为 69 ms。CH08 在[切换前](../training-output/v3/export/before.json)和切换后均无视频。详见[发布记录](../training-output/v3/export/deployment.json)。
+
+### v2-C 历史回放
 
 在 v2 的 287 张测试图上以 IoU 0.50、置信度 0.40 回放，结果如下。实际检测保留 0.10 的候选门槛，跟踪和姿态融合另行处理。
 
@@ -29,10 +40,10 @@
 从 `nvr-web` 目录执行。使用项目虚拟环境中的 Ultralytics 8.4.253、coremltools 9.0、onnx、onnxslim 和 onnxruntime。该版本中 `nms=False` 选择 YOLO26 端到端检测头，`nms=None` 输出供外部 NMS 使用的原始预测。分别创建模型实例，避免两次导出共享状态。
 
 ```bash
-RUN=training-output/v2
+RUN=training-output/v3
 mkdir -p "$RUN"
 OUT=$(mktemp -d "$RUN/reexport.XXXXXX")
-NAME=yolo26s_person_v2_640
+NAME=yolo26s_person_v3_640
 cp "models/$NAME.pt" "$OUT/$NAME.pt"
 YOLO_OFFLINE=true ../venv/bin/python - "$OUT/$NAME.pt" <<'PY'
 import sys
@@ -42,11 +53,11 @@ options = dict(imgsz=640, batch=1, dynamic=False, device="cpu")
 YOLO(sys.argv[1]).export(format="coreml", quantize=16, nms=False, max_det=300, **options)
 YOLO(sys.argv[1]).export(format="onnx", nms=None, opset=17, simplify=True, **options)
 PY
-../venv/bin/python training/check_export.py --version v2 --model "$OUT/$NAME.mlpackage" --output "$OUT/coreml.json"
-../venv/bin/python training/check_export.py --version v2 --model "$OUT/$NAME.onnx" --output "$OUT/onnx.json"
+../venv/bin/python training/check_export.py --version v3 --model "$OUT/$NAME.mlpackage" --output "$OUT/coreml.json"
+../venv/bin/python training/check_export.py --version v3 --model "$OUT/$NAME.onnx" --output "$OUT/onnx.json"
 ```
 
-回放直接调用服务解码函数，不占用监听端口。部署前检查输出形状、精度和耗时，确认后将完整的 `.mlpackage` 目录及 `.onnx` 文件复制到 `models/`。换版本时使用新文件名以保留回滚能力。本版两种导出和回放报告均在 `training-output/v2/export/`。
+回放直接调用服务解码函数，不占用监听端口。部署前检查输出形状、精度和耗时，确认后将完整的 `.mlpackage` 目录及 `.onnx` 文件复制到 `models/`。换版本时使用新文件名以保留回滚能力。本版两种导出和回放报告均在 `training-output/v3/export/`。
 
 首次搭建环境可按 [.env.example](../.env.example) 使用已发布的 640 检测模型。需要姿态估计或 416 对照模型时，可在独立目录中另行导出。
 
@@ -63,12 +74,13 @@ mv -n yolo26n-pose.onnx yolo26n-pose_416.onnx
 ## 服务切换与检查
 
 - Mac 由 `~/Library/LaunchAgents/com.nvr.detector.plist` 托管 [run_native_detector.sh](../run_native_detector.sh)。脚本默认加载上表的 CoreML 包，保留 `DETECT_INPUT=640`、`POSE_INPUT=416`、`DETECT_CONF=0.10`。同一时间仅允许一个进程监听 17321。已有 launchd 服务时不要另行手动启动脚本。
-- 容器在 `.env` 中设置 `DETECT_MODEL=/app/models/yolo26s_person_v2_640.onnx`、`DETECT_INPUT=640`、`DETECT_CONF=0.10`、`DETECT_NATIVE_HOST=host.docker.internal` 和 `DETECT_NATIVE_PORT=17321`。原生连接断开时由 ONNX 接管。容器启动时也需要能读取 ONNX。[Dockerfile](../Dockerfile) 将模型复制进镜像，更新 ONNX 后需重新构建镜像并创建容器。
+- 容器在 `.env` 中设置 `DETECT_MODEL=/app/models/yolo26s_person_v3_640.onnx`、`DETECT_INPUT=640`、`DETECT_CONF=0.10`、`DETECT_HIGH=0.36`、`DETECT_NATIVE_HOST=host.docker.internal` 和 `DETECT_NATIVE_PORT=17321`。原生连接断开时由 ONNX 接管。容器启动时也需要能读取 ONNX。[Dockerfile](../Dockerfile) 将模型复制进镜像，更新 ONNX 后需重新构建镜像并创建容器。
 - [native_detector.py](../native_detector.py) 同时支持新端到端输出和旧 Apple NMS 的归一化中心点与宽高输出。回滚时保留已修复的坐标转换与空框处理。
 
 ```bash
-docker compose up -d --build --no-deps nvr-web
+sh build_hd_reader.sh
 launchctl kickstart -k "gui/$(id -u)/com.nvr.detector"
+docker compose up -d --build --no-deps nvr-web
 lsof -nP -iTCP:17321 -sTCP:LISTEN
 tail -n 15 native_detector.log
 docker compose logs --since 3m nvr-web | grep -E 'ONNX 就绪|已连接原生检测进程'
@@ -87,7 +99,7 @@ docker compose up -d --no-build --no-deps --force-recreate nvr-web
 launchctl kickstart -k "gui/$(id -u)/com.nvr.detector"
 ```
 
-核对服务健康及实时检测后再将登记表中的 `deployed` 指回 `v1`。恢复 v2 时使用上表文件及 `nvr-web-nvr-web:person-v2` 镜像。仅切换部署版本不会改变 v3 的微调起点。
+核对服务健康及实时检测后再将登记表中的 `deployed` 指回 `v1`。恢复 v3-A 时使用上表文件，按[部署说明](../HD_E2.md)重新构建。
 
 ## 回滚到 YOLO26n 640
 
@@ -99,4 +111,4 @@ docker compose up -d --no-build --no-deps --force-recreate nvr-web
 launchctl kickstart -k "gui/$(id -u)/com.nvr.detector"
 ```
 
-恢复 v2 时将两个文件名改回上表值，使用 `nvr-web-nvr-web:person-v2` 替代回滚命令中的旧镜像标签。
+恢复 v3-A 时将两个文件名改回上表值，按[部署说明](../HD_E2.md)重新构建。

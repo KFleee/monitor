@@ -159,7 +159,7 @@ python nvr-web/native_detector.py     # 监听 17321,接收容器转发的帧
 
 ## 俯视人体检测微调
 
-[训练标准](nvr-web/training/README.md)与[模型版本登记表](nvr-web/training/versions.json)记录 YOLO26s 基座及历次微调。当前部署 v2-C（v1 与新增数据合并后全量微调）。v3 的[六组对照](nvr-web/training/README.md#v3-高清原图与子码流模拟对照)保留从 v2-C 起训的四组，并加入从原始 YOLO26s 起训的原图全量微调和两阶段微调。每版在 `training-output/vN/dataset/` 独立归档[图片、原始 JSON、YOLO 标签及划分清单](nvr-web/training/README.md#每版独立数据集)，同版候选共享划分，在验证集上选版。执行 `venv/bin/python nvr-web/training/train.py plan` 可只读查看下一轮配置。另见[模型部署](nvr-web/models/README.md)和[待标图片预打标](nvr-web/training/README.md#待标图片预打标)。
+[训练标准](nvr-web/training/README.md)与[模型版本登记表](nvr-web/training/versions.json)记录 YOLO26s 基座及历次微调。当前部署 v3-A，保留 v3-C 对照权重。实时流采用[高清 640 与按需 E2 复检](nvr-web/HD_E2.md)，详见[分批上线与实测结果](nvr-web/training/reports/hd-e2-demand-20261231/README.md)。每版在 `training-output/vN/dataset/` 独立归档[图片、原始 JSON、YOLO 标签及划分清单](nvr-web/training/README.md#每版独立数据集)，同版候选共享划分，在验证集上选版。执行 `venv/bin/python nvr-web/training/train.py plan` 可只读查看下一轮配置。另见[模型部署](nvr-web/models/README.md)和[待标图片预打标](nvr-web/training/README.md#待标图片预打标)。
 
 ## 工具脚本
 

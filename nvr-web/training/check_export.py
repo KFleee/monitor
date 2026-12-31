@@ -11,7 +11,9 @@ from time import perf_counter
 import cv2
 import numpy as np
 
-from evaluate import IMGSZ, IOU, ROOT, THRESHOLDS, load_split, score
+from evaluate import IMGSZ, IOU, ROOT, THRESHOLDS as EVAL_THRESHOLDS, load_split, score
+
+THRESHOLDS = tuple(sorted(set(EVAL_THRESHOLDS) | {0.36}))
 
 
 def load_backend(path, size, threads):

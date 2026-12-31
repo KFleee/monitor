@@ -24,6 +24,7 @@ import numpy as np
 from adaptive_tracker import (AdaptiveTracker, iou as _iou, merge_detail,
                               prediction_conflict, relink_pairs, same_box)
 from track_nms import TrackNMS, stream_indices
+from e2_policy import HINT, REASONS, RecentTracks
 from sampler import Sampler   # 训练数据采样(三源: pos/motion/neg)
 
 # ---------------- 配置(环境变量) ----------------
@@ -68,6 +69,7 @@ DETECT_CHANNELS_HIGH = ({int(c) for c in _raw_hi.split(",") if c.strip()}
                         if _raw_hi else set())
 DETECT_FPS_HIGH = float(os.environ.get("DETECT_FPS_HIGH", "15"))
 POSE_CHANNELS = _tracking_channels("POSE_CHANNELS")
+HD_E2_EVERY = int(os.getenv("HD_E2_EVERY", "0"))
 POSE_EVERY = int(os.environ.get("POSE_EVERY", "2"))              # 每N个检测帧抽1帧做姿态
 POSE_FUSE = os.environ.get("POSE_FUSE", "1") in ("1", "true")    # 姿态融合开关
 FUSE_IOU = 0.40              # 判定"姿态证实"的IoU阈值
@@ -295,7 +297,7 @@ class NativeLink:
 
     # ---- 供上层调用(任意线程) ----
     def send(self, ch: int, ts_ms: float, w: int, h: int, data,
-             task: int = 0) -> bool:
+             task: int = 0, hints=b"") -> bool:
         if self.sock is None:
             return False
         longest_side = max(w, h)
@@ -312,8 +314,8 @@ class NativeLink:
             key = (ch, task)
             pending = self._outbox.get(key)
             if pending is None or ts_ms > pending[0]:
-                deadline = time.monotonic() + (.055 if task else .25)
-                self._outbox[key] = (int(ts_ms), w, h, data, deadline)
+                deadline = time.monotonic() + (.055 if task in (1, 2) else .25)
+                self._outbox[key] = (int(ts_ms), w, h, data, deadline, hints)
                 self._cv.notify()
         return True
 
@@ -366,13 +368,15 @@ class NativeLink:
                     sock = self.sock
                     if sock is None or not self._outbox:
                         continue
-                    (ch, task), (ts, w, h, data, deadline) = self._outbox.popitem(last=False)
+                    (ch, task), (ts, w, h, data, deadline, hints) = self._outbox.popitem(last=False)
                 if time.monotonic() > deadline:
                     continue
                 # 关键: len(memoryview)返回第一维长度(如312), 必须用 nbytes!
                 nbytes = data.nbytes if hasattr(data, "nbytes") else len(data)
-                sock.sendall(struct.pack("!HQHHIB", ch, ts, w, h, nbytes, task))
+                sock.sendall(struct.pack("!HQHHIB", ch, ts, w, h, nbytes+len(hints), task))
                 sock.sendall(data)    # memoryview 零拷贝直发
+                if hints:
+                    sock.sendall(hints)
             except OSError:
                 self._drop(sock)
             except Exception as e:
@@ -389,8 +393,17 @@ class NativeLink:
                         need, w = 13 + n * 224, 56
                     else:
                         need, w = 13 + n * 20, 5
+                    if task in (3, 4):
+                        need += 20 + (task == 4)  # !H4fh，按需模式另带原因
                     if len(buf) < need:
                         break
+                    if task in (3, 4):
+                        count, *roi, age = struct.unpack_from("!H4fh", buf, 13)
+                        reason = REASONS[buf[33]] if task == 4 else "fixed"
+                        rows = np.frombuffer(buf[33+(task == 4):need], np.float32).reshape(n, 5)
+                        buf = buf[need:]
+                        self.on_e2(ch, ts, rows[:count], rows[count:], tuple(roi), age, reason)
+                        continue
                     arr = (np.frombuffer(buf[13:need], np.float32)
                            .reshape(n, w) if n
                            else np.zeros((0, w), np.float32))
@@ -422,6 +435,8 @@ class _Frame:
     poses: np.ndarray | None = None
     detail: np.ndarray | None = None
     deadline: float = 0.
+    hd_age: int | None = None
+    reason: str | None = None
 
 
 class TrackingStream:
@@ -436,11 +451,16 @@ class TrackingStream:
     def reset(self):
         with self.cv:
             self.pending.clear()
+            self.recent = RecentTracks()
             self.tracker = AdaptiveTracker(
                 DETECT_HIGH, continuity=self.channel in TRACK_CONTINUITY_CHANNELS,
                 window=self.channel in TRACK_WINDOW_CHANNELS,
                 adaptive_nms=self.channel in TRACK_NMS_CHANNELS, nms_frames=TRACK_NMS_FRAMES)
             self.cv.notify()
+
+    def hints(self, clock_ms):
+        with self.cv:
+            return b"".join(HINT.pack(*box) for box in self.recent.boxes(clock_ms))
 
     def register(self, ts, media_ms, wait_pose, roi, sample=None, gray=None):
         with self.cv:
@@ -456,11 +476,13 @@ class TrackingStream:
             self.pending.pop(ts, None)
             self.cv.notify()
 
-    def receive(self, ts, kind, rows):
+    def receive(self, ts, kind, rows, *, e2=None):
         with self.cv:
             frame = self.pending.get(ts)
             if frame is None:  # 已经发布、已丢弃或者上一轮拉流的回包
                 return
+            if e2 is not None:
+                frame.detail, frame.roi, frame.hd_age, frame.reason = e2
             if kind == "dets":
                 # 原生断开时 CPU 多线程可能乱序。更新的结果已到则跳过缺失的旧帧。
                 for old in list(self.pending):
@@ -495,10 +517,17 @@ class TrackingStream:
                     tracker = self.tracker
                 poses = frame.poses if POSE_FUSE else None
                 dets = merge_detail(frame.dets, frame.detail, frame.roi, poses, tracker.tracks)
+                e2 = None
+                if frame.hd_age is not None:
+                    n = len(frame.dets)
+                    promoted = (dets[:n, 4] >= DETECT_HIGH) & (frame.dets[:, 4] < DETECT_HIGH)
+                    e2 = dict(ageMs=frame.hd_age, reason=frame.reason, added=len(dets)-n,
+                              promoted=int(promoted.sum()))
                 clock = ts if frame.media_ms is None else frame.media_ms
                 tracks = tracker.update(dets, clock, poses, frame.gray)
                 with self.cv:
                     if tracks is not None and tracker is self.tracker:
+                        self.recent.update(tracker.tracks, clock)
                         # 用灰度块维持的显示框不能写回训练采样的 TXT。
                         sample_tracks = None
                         if frame.sample is not None:
@@ -506,7 +535,7 @@ class TrackingStream:
                                     and not (tracker.continuity and t.partial)}
                             sample_tracks = [box for box in tracks if box[0] in seen]
                         self.publish(self.channel, ts, tracks, media_ms=frame.media_ms,
-                                     poses=frame.poses, sample=frame.sample, sample_tracks=sample_tracks)
+                                     poses=frame.poses, sample=frame.sample, sample_tracks=sample_tracks, e2=e2)
             except Exception as e:
                 print(f"[detector] ch{self.channel} 追踪异常: {e}", flush=True)
 
@@ -518,6 +547,7 @@ class Detector:
         self.hub = None                      # app.py 启动时注入
         self.q: queue.Queue = queue.Queue(maxsize=64)
         self.trackers: dict[int, IoUTracker] = {}
+        self._e2_count = {}
         self._prev_gray: dict[int, np.ndarray] = {}   # 帧差运动检测的上一帧
         self._last: dict[int, tuple] = {}   # ch -> (ts_ms, frame, motion) 供采样与结果对齐
         self.sampler = Sampler()
@@ -528,6 +558,8 @@ class Detector:
             self.native = NativeLink(NATIVE_HOST, NATIVE_PORT)
             self.native.on_dets = self.process_dets
             self.native.on_pose = self.process_pose
+            self.native.on_e2 = lambda ch, ts, rows, detail, roi, age, reason: self.streams[ch].receive(
+                ts, "dets", rows, e2=(detail, roi, age, reason))
             if DETAIL_ROIS:
                 # 复用原生检测协议，独立连接区分全图和局部返回的同一时间戳。
                 self.detail = NativeLink(NATIVE_HOST, NATIVE_PORT)
@@ -600,7 +632,14 @@ class Detector:
         # 优先原生加速(CoreML/ANE); 不可用则容器内 CPU 推理
         if self.native is not None:
             h, w = frame.shape[:2]
-            if self.native.send(channel, ts_ms, w, h, frame.data):
+            task, hints = 0, b""
+            if stream and HD_E2_EVERY > 0 and channel not in DETAIL_ROIS:
+                seq = self._e2_count.get(channel, channel)
+                self._e2_count[channel] = seq + 1
+                if seq % HD_E2_EVERY == 0:
+                    task = 4
+                    hints = stream.hints(ts_ms if media_ms is None else media_ms)
+            if self.native.send(channel, ts_ms, w, h, frame.data, task=task, hints=hints):
                 if roi:
                     crop = np.ascontiguousarray(frame[y:b, x:r])
                     self.detail.send(channel, ts_ms, r-x, b-y, crop.data, task=2)
@@ -817,11 +856,12 @@ class Detector:
         self._publish(channel, ts_ms, boxes, sample=self._last.get(channel), sample_tracks=tracks)
 
     def _publish(self, channel, ts_ms, boxes, *, media_ms=None, poses=None,
-                 sample=None, sample_tracks=None):
+                 sample=None, sample_tracks=None, e2=None):
         if poses is not None:
             self._publish_pose(channel, ts_ms, poses, media_ms)
         payload = json.dumps({
             "type": "det", "ch": channel,
+            **({("hd" if e2["reason"] == "skip" else "e2"): e2} if e2 is not None else {}),
             "ts": int(ts_ms), "mediaMs": media_ms,
             "boxes": [[i, round(x, 4), round(y, 4), round(w, 4),
                        round(hh, 4), round(s, 2)] for i, x, y, w, hh, s in boxes],

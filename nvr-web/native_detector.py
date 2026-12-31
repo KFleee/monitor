@@ -7,10 +7,13 @@ Mac 原生检测进程: 双后端真并行
 - 监听 TCP 接收容器转发帧, 按任务类型路由到对应模型
 
 二进制协议(长度前缀):
-  请求: 2B通道 + 8B时间戳ms + 2B宽 + 2B高 + 4B帧字节数 + 1B任务(0检测/1姿态/2局部复检) + BGR帧
+  请求: 2B通道 + 8B时间戳ms + 2B宽 + 2B高 + 4B帧字节数 + 1B任务(0检测/1姿态/2局部复检/3高清E2/4按需E2) + BGR帧
+        任务4在 BGR 后追加 0–64 个 !4f 近期轨迹框，长度包含追加部分。
   响应: 2B通道 + 8B时间戳ms + 1B任务 + 2B数量
         全图与局部检测沿用各自连接上的任务 0 回包，姿态回包为任务 1
         检测载荷: N×5×f32 (x1,y1,x2,y2,score 归一化)
+        任务3回包附加 !H4fh (主框数、归一化 ROI、对齐偏差 ms)，随后主框、局部框各 N×5。
+        任务4在任务3附加头之后、框之前增加 1B 原因编号。未命中高清则回任务0。
         姿态载荷: N×56×f32 (框4+分数1+关键点17×3, 归一化)
 """
 import os
@@ -26,12 +29,16 @@ import onnxruntime as ort
 from PIL import Image
 
 from native_queue import NativeFrameQueue
+from hd_e2 import MainStreams, detect_pair
+from e2_policy import HINT, MAX_HINTS, REASONS
+
+HD = MainStreams()
 
 PORT = int(os.environ.get("DET_NATIVE_PORT", "17321"))
 BASE = os.path.dirname(os.path.abspath(__file__))
 DETECT_MODEL = os.environ.get(
     "DETECT_MODEL_COREML",
-    os.path.join(BASE, "models", "yolo26s_person_v2_640.mlpackage"))
+    os.path.join(BASE, "models", "yolo26s_person_v3_640.mlpackage"))
 POSE_MODEL = os.environ.get(
     "POSE_MODEL",
     os.path.join(BASE, "models", "yolo26n-pose_416.onnx"))
@@ -83,7 +90,7 @@ def infer_det(frame):
     if "coordinates" in out:  # Apple NMS 返回归一化的中心点和宽高
         boxes = np.asarray(out["coordinates"]).reshape(-1, 4)
         if not len(boxes):
-            return []
+            return np.empty((0, 5), np.float32)
         confs = np.asarray(out["confidence"]).reshape(len(boxes), -1)
         cx, cy, w, h = boxes.T * INPUT
         d = np.column_stack((cx - w/2, cy - h/2, cx + w/2, cy + h/2,
@@ -166,6 +173,33 @@ def worker(model, q, infer, task):
     while True:
         conn, ch, ts, frame = q.get()
         try:
+            if isinstance(frame, tuple):
+                frame, at, hints = frame
+                packet = None
+                try:
+                    sample = HD.choose(ch, frame, at) if INPUT == 640 else None
+                    if sample is not None:
+                        nv12, age = sample
+                        demand = hints is not None and ch in HD.demand
+                        main, roi, detail, reason = detect_pair(
+                            nv12, ch, infer, HD.high, hints=hints if demand else None,
+                            elapsed=at-HD.last_crop.get(ch, -float('inf')))
+                        if reason != 'skip':
+                            HD.last_crop[ch] = at
+                        packet = (struct.pack("!HQBHH4fh", ch, ts, 4 if demand else 3,
+                                              len(main)+len(detail), len(main), *roi, age)
+                                  + (bytes([REASONS.index(reason)]) if demand else b'')
+                                  + main.tobytes() + detail.tobytes())
+                except Exception as exc:
+                    print(f'[E2] ch{ch} 回退子帧 {type(exc).__name__}', flush=True)
+                if packet is not None:
+                    # 断线时交给外层处理，避免在未完整发送的包后追加子帧回包。
+                    with _reply_lock:
+                        conn.sendall(packet)
+                    _stats_tick(0)
+                    if reason != 'skip':
+                        _stats_tick(0)
+                    continue
             results = infer(frame)
             arr = np.array(results, np.float32).reshape(-1, 56 if task else 5)
             with _reply_lock:
@@ -193,12 +227,20 @@ def handle_conn(conn: socket.socket, addr):
                     break
                 raw = buf[19:19 + ln]
                 del buf[:19 + ln]
-                if ln != w * h * 3:
+                size = w*h*3
+                hints = None
+                if task == 4:
+                    if not 0 <= ln-size <= MAX_HINTS*HINT.size or (ln-size) % HINT.size:
+                        continue
+                    hints = list(HINT.iter_unpack(raw[size:]))
+                elif ln != size:
                     continue
-                frame = np.frombuffer(raw, np.uint8).reshape(h, w, 3)
+                frame = np.frombuffer(raw, np.uint8, count=size).reshape(h, w, 3)
                 if task == 1:
                     if _pose_sess is not None:
                         pose_q.put(conn, ch, ts, frame, auxiliary=True)
+                elif task in (3, 4):
+                    det_q.put(conn, ch, ts, (frame, time.monotonic(), hints))
                 elif task in (0, 2):
                     det_q.put(conn, ch, ts, frame, auxiliary=task == 2)
             chunk = conn.recv(1 << 20)
@@ -217,6 +259,8 @@ def handle_conn(conn: socket.socket, addr):
 
 
 def main():
+    # 多路同时取帧时限制 OpenCV 内部并行，避免抢占姿态推理。
+    cv2.setNumThreads(2)
     threading.Thread(target=worker,
                      args=(det_model, det_q, infer_det, 0),
                      daemon=True, name="det").start()
